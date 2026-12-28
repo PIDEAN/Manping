@@ -262,7 +262,8 @@ private struct AppButtonBody: View {
     let pressed = configuration.isPressed
     guard isEnabled else { return role == .plain ? .clear : Theme.fill(scheme) }
     switch role {
-    case .primary, .secondary: return .clear
+    case .primary: return Theme.accent.opacity(pressed ? 0.8 : 1)
+    case .secondary: return .clear
     case .plain: return pressed ? Theme.fillPressed(scheme) : hovering ? Theme.fillHover(scheme) : .clear
     case .destructive: return Theme.danger(scheme).opacity(pressed ? 0.24 : hovering ? 0.18 : 0.12)
     }
@@ -335,7 +336,7 @@ extension View {
 
   /// Apply to the one view inside a `cardGrid()` scroll view that contains its cards (the grid,
   /// or the stack around several grids). Without it, cards track hover themselves.
-  func cardGridContent() -> some View { modifier(CardGridContentModifier()) }
+  func cardGridContent(poster: Bool = false) -> some View { modifier(CardGridContentModifier(poster: poster)) }
 }
 
 private struct CardGridModifier: ViewModifier {
@@ -363,17 +364,22 @@ private struct CardGridModifier: ViewModifier {
 }
 
 private struct CardGridContentModifier: ViewModifier {
+  let poster: Bool
+  @Environment(\.displayScale) private var displayScale
   @Environment(\.browsingPageActive) private var browsingPageActive
   @Environment(\.cardGridHover) private var grid
+  @State private var gridWidth: CGFloat = 0
   func body(content: Content) -> some View {
     if let grid {
       // One geometry read per frame for the whole grid: where the content sits in the viewport.
       content
         .coordinateSpace(.named(CardGridHover.content))
-        .onGeometryChange(for: CGPoint.self) { $0.frame(in: .named(CardGridHover.viewport)).origin } action: { origin in
-          if browsingPageActive { grid.contentMoved(to: origin) }
+        .onGeometryChange(for: CGRect.self) { $0.frame(in: .named(CardGridHover.viewport)) } action: { frame in
+          if gridWidth != frame.width { gridWidth = frame.width }
+          if browsingPageActive { grid.contentMoved(to: frame.origin) }
         }
         .environment(\.cardGridTracker, grid)
+        .environment(\.gridCoverPixels, ThumbnailSize.gridPixels(width: gridWidth, scale: displayScale, poster: poster))
     } else {
       content
     }
@@ -423,7 +429,11 @@ private struct CardGridContentModifier: ViewModifier {
   func report(_ card: CardHoverState, frame: CGRect) {
     reports += 1
     frames[ObjectIdentifier(card)] = Tracked(card: card, frame: frame, order: reports)
-    if frames.count > 256 { frames = frames.filter { $0.value.card != nil } }
+    // A retained grid may have hundreds of live cards. Sweep weak entries in batches;
+    // filtering the whole table for every new frame makes a full relayout quadratic.
+    if frames.count > 256, reports.isMultiple(of: 128) {
+      frames = frames.filter { $0.value.card != nil }
+    }
     // Cards report one after another; decide once they all have.
     if !paused { scheduleResolve() }
   }
@@ -486,7 +496,7 @@ private struct CardGridContentModifier: ViewModifier {
 
   private func card(at point: CGPoint) -> CardHoverState? {
     var best: Tracked?
-    for entry in frames.values where entry.card != nil && entry.frame.contains(point) {
+    for entry in frames.values where entry.frame.contains(point) && entry.card != nil {
       if entry.order > best?.order ?? 0 { best = entry }
     }
     return best?.card
@@ -598,7 +608,7 @@ struct RecommendBadge: View {
   var body: some View {
     Text(text).font(Theme.Font.caption2.weight(.semibold)).foregroundStyle(.white).lineLimit(1)
       .padding(.horizontal, 7).frame(height: 18)
-      .background(.white.opacity(0.18), in: Capsule())
+      .background(Theme.mediaBadge, in: Capsule())
       .overlay(Capsule().strokeBorder(.white.opacity(0.28), lineWidth: 0.5))
   }
 }

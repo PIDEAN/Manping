@@ -1,8 +1,29 @@
+import Foundation
 import XCTest
 
 @testable import ManpingCore
 
 final class LivePresentationTests: XCTestCase {
+  func testInlineEmotesKeepSortedTokensAndURLDecoding() throws {
+    var history = LiveChatHistory()
+    let entries: [String: LiveJSON] = [
+      "[b]": .object(["url": .string("https://fixture.invalid/b.png")]),
+      "[a]": .object(["url": .string("https://fixture.invalid/a.png")]),
+      "[missing]": .object([:]),
+      "[nonstring]": .object(["url": .integer(123)]),
+      "[invalid]": .object(["url": .string("https://[")]),
+    ]
+    history.add(user: "tester", text: "[b][a]", kind: .danmaku, emotes: .object(entries))
+    let line = try XCTUnwrap(history.lines.last)
+    let legacy = entries.sorted { $0.key < $1.key }.compactMap { token, value -> RPCEmote? in
+      guard let url = value["url"].string,
+        let data = try? JSONEncoder().encode(["text": token, "image": url])
+      else { return nil }
+      return try? JSONDecoder().decode(RPCEmote.self, from: data)
+    }
+    XCTAssertEqual(line.inlineEmotes, legacy)
+    XCTAssertEqual(line.inlineEmotes.map(\.text), ["[a]", "[b]"])
+  }
   func testGiftArtworkSurvivesRoomIntersectionAndFallsBackToWebP() {
     let panel: LiveJSON = .object(["gold_list": .array([.object(["id": .integer(1)])])])
     let raw: LiveJSON = .object([

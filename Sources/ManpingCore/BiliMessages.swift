@@ -59,6 +59,17 @@ extension BiliService {
   }
   public func chatSessions(offset: Int64 = 0, expectedIdentity: AuthSnapshot? = nil) async throws -> ChatSessionPage {
     guard offset >= 0 else { throw BiliError.invalidResponse("Invalid chat offset") }
+    let identity = expectedIdentity ?? authSnapshot()
+    var cursor = offset
+    while true {
+      try Task.checkCancellation()
+      let page = try await chatSessionPage(offset: cursor, expectedIdentity: identity)
+      if !page.sessions.isEmpty || !page.hasMore { return page }
+      // Filtered pages cannot advance the sidebar's visible row count.
+      cursor = page.offset
+    }
+  }
+  private func chatSessionPage(offset: Int64, expectedIdentity: AuthSnapshot) async throws -> ChatSessionPage {
     guard let raw = try await messageWebREST(.sessions, fields: ["session_type": "1", "group_fold": "1",
       "sort_rule": "2", "end_ts": String(offset)], expectedIdentity: expectedIdentity) as? [String: Any] else {
       throw BiliError.invalidResponse("Invalid chat sessions response")
@@ -81,8 +92,9 @@ extension BiliService {
         timestamp: messageInteger(row["session_ts"]), sessionType: messageInteger(row["session_type"]),
         maxSequence: messageInteger(row["max_seqno"]), acknowledgedSequence: messageInteger(row["ack_seqno"]))
     }
-    return ChatSessionPage(sessions: sessions, offset: messageInteger(list.last?["session_ts"]),
-      hasMore: messageInteger(raw["has_more"]) == 1 && !list.isEmpty)
+    let next = messageInteger(list.last?["session_ts"])
+    return ChatSessionPage(sessions: sessions, offset: next,
+      hasMore: messageInteger(raw["has_more"]) == 1 && next > 0 && (offset == 0 || next < offset))
   }
   public func conversationMessages(talkerID: Int64, beforeSequence: Int64? = nil,
     expectedIdentity: AuthSnapshot? = nil) async throws -> ConversationPage {

@@ -187,6 +187,9 @@ public final class IsolatedAuthTransport: AuthTransport, Sendable {
     session = URLSession(
       configuration: config, delegate: AuthRedirectDelegate(), delegateQueue: nil)
   }
+  /// Retires this session without cancelling tasks already submitted to it.
+  public func finishTasksAndInvalidate() { session.finishTasksAndInvalidate() }
+
   public func send(_ request: URLRequest) async throws -> AuthHTTPResponse {
     let diagnostics = diagnosticLogging && ProcessInfo.processInfo.environment["MANPING_NETWORK_DIAGNOSTICS"] == "1"
     let started = Date()

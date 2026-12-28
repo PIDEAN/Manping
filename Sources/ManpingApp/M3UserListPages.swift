@@ -7,9 +7,10 @@ struct M3FollowingPage: View {
   @StateObject private var library: LibraryModel
   @StateObject private var relations: UserRelationsModel
   @State private var groupID: Int64?
+  @State private var sidebarResize = SidebarResizeState()
   @AppStorage("m3FollowingSidebarHidden") private var sidebarHidden = false
   @AppStorage("m3FollowingSidebarWidth") private var storedWidth = Double(Theme.secondarySidebarWidth)
-  private var sidebarWidth: CGFloat { min(400, max(180, CGFloat(storedWidth))) }
+  private var sidebarWidth: CGFloat { CGFloat(sidebarResize.displayedWidth(storedWidth: storedWidth, range: 180...400)) }
   @Environment(\.colorScheme) private var scheme
 
   init(model: AppModel, mid: Int64) {
@@ -40,7 +41,7 @@ struct M3FollowingPage: View {
             }.padding(.horizontal, 10).padding(.bottom, 12)
           }
         }.frame(width: sidebarWidth).transition(.move(edge: .leading).combined(with: .opacity))
-        SidebarResizeHandle(width: $storedWidth, range: 180...400)
+        SidebarResizeHandle(width: $storedWidth, resize: $sidebarResize, range: 180...400)
       }
       VStack(spacing: 0) {
         M3UserResults(library: library, relations: relations, model: model, emptyText: "这个分组还没有关注的人")
@@ -138,7 +139,7 @@ struct M3UserCard: View {
   var body: some View {
     HStack(alignment: .center, spacing: 12) {
       Button { model.openOverlay(.userSpace(user.id)) } label: {
-        CachedImage(url: user.avatar).frame(width: 44, height: 44).clipShape(Circle())
+        Thumbnail(url: user.avatar, width: 44, height: 44).clipShape(Circle())
           .overlay(Circle().strokeBorder(Theme.separator(scheme), lineWidth: 0.5))
       }.buttonStyle(.plain)
       VStack(alignment: .leading, spacing: 4) {

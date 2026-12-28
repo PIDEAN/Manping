@@ -102,6 +102,35 @@ final class CoreTests: XCTestCase {
     XCTAssertEqual(try recovered.records().first?.state, "interrupted")
     XCTAssertEqual(try recovered.records().first?.progress, 0.4)
   }
+  func testDownloadBatchRollbackAndRecoveryPreserveOrder() throws {
+    let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: folder) }
+    let file = folder.appendingPathComponent("tasks.sqlite")
+    let rows = (0..<48).map {
+      DownloadRecord(id: "item-\($0)", bvid: "BV-test", title: "part \($0)")
+    }
+    let expected = rows.reversed().map(\.id)
+    do {
+      let store = try DownloadStore(url: file)
+      try store.saveBatch([])
+      try store.saveBatch(rows)
+      var updated = rows[0]
+      updated.state = "complete"
+      updated.progress = 1
+      var invalid = rows[1]
+      invalid.progress = .nan
+      XCTAssertThrowsError(try store.saveBatch([updated, invalid]))
+      XCTAssertEqual(
+        try store.records().last?.state, "queued", "a failed batch also rolls back earlier updates")
+      try store.save(updated)
+      XCTAssertEqual(try store.records().map(\.id), expected)
+    }
+    let reopened = try DownloadStore(url: file).records()
+    XCTAssertEqual(reopened.map(\.id), expected)
+    XCTAssertEqual(reopened.last?.state, "complete")
+    XCTAssertEqual(reopened.filter { $0.state == "interrupted" }.count, rows.count - 1)
+  }
+
   func testServiceHTTPFailureAndMissingFFmpeg() async throws {
     let config = URLSessionConfiguration.ephemeral
     config.protocolClasses = [FailureProtocol.self]
@@ -158,6 +187,17 @@ final class CoreTests: XCTestCase {
       "[credential-bearing diagnostic redacted]")
     XCTAssertEqual(
       DiagnosticRedactor.sanitize("qrcode_key=private"), "[credential-bearing diagnostic redacted]")
+  }
+
+  func testDiagnosticRedactsTokenFieldsAndURLSchemes() {
+    for marker in ["access_key", "ACCESS_TOKEN", "refresh_token", "id_token", "csrf", "api_key",
+                   "Bearer", "sk-fixture", "sk-_fixture", "sk-", "DedeUserID", "buvid3"] {
+      XCTAssertEqual(DiagnosticRedactor.sanitize("log \(marker) synthetic"), "[credential-bearing diagnostic redacted]")
+    }
+    for scheme in ["HTTPS", "WSS", "ws", "ss"] {
+      XCTAssertEqual(DiagnosticRedactor.sanitize("failure \(scheme)://fixture.invalid/path"), "failure [URL redacted]")
+    }
+    XCTAssertEqual(DiagnosticRedactor.sanitize("decoder failed"), "decoder failed")
   }
 
   func testActualFFmpegMerge() async throws {

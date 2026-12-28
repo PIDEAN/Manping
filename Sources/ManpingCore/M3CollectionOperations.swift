@@ -78,12 +78,17 @@ extension BiliService {
   private func collectionPage(_ page: Int) throws {
     guard (1...1_000_000).contains(page) else { throw BiliError.invalidResponse("Invalid collection page") }
   }
+  private static let collectionDate: DateFormatter = {
+    let formatter = DateFormatter()
+    formatter.locale = Locale(identifier: "en_US_POSIX")
+    formatter.timeZone = .autoupdatingCurrent
+    formatter.dateFormat = "yyyy-MM-dd"
+    return formatter
+  }()
   private static func collectionVideo(_ item: [String: Any], addedKey: String) throws -> LibraryEntry {
     var normalized = item
     if let timestamp = JSONValue.int64(item[addedKey]), timestamp > 0 {
-      let formatter = DateFormatter(); formatter.locale = Locale(identifier: "en_US_POSIX")
-      formatter.dateFormat = "yyyy-MM-dd"
-      normalized["subtitle"] = formatter.string(from: Date(timeIntervalSince1970: Double(timestamp))) + " 加入"
+      normalized["subtitle"] = collectionDate.string(from: Date(timeIntervalSince1970: Double(timestamp))) + " 加入"
     }
     return .video(try libraryVideo(normalized))
   }

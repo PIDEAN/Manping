@@ -3,6 +3,13 @@ import Darwin
 import XCTest
 @testable import ManpingCore
 
+private final class CompletionProgress: @unchecked Sendable {
+  private let lock = NSLock()
+  private var stored: [Double] = []
+  var values: [Double] { lock.withLock { stored } }
+  func append(_ value: Double) { lock.withLock { stored.append(value) } }
+}
+
 final class M7DownloadTests: XCTestCase {
   func testLegacyPayloadAndOptionalPlanRoundTrip() throws {
     let old = Data(#"{"id":"old","bvid":"BVfixture","title":"Old","state":"downloading","progress":0.3,"output":"","error":""}"#.utf8)
@@ -114,6 +121,67 @@ final class M7DownloadTests: XCTestCase {
       from: Data(contentsOf: file.appendingPathExtension("resume.json")))
     XCTAssertEqual(metadata.identity, replacement)
   }
+  func testCompletedBoundStreamRetrySkipsHTTPRangeAndReportsCompletion() async throws {
+    let fixture = try DownloadHTTPFixture(); defer { fixture.stop() }
+    let file = fixture.folder.appendingPathComponent("completed.m4s")
+    let identity = "aid:1:cid:2:video:80:codec:7:bw:1000"
+    _ = try await DownloadWorker.resumeTransfer(request: fixture.request("resume"), to: file, identity: identity)
+    let metadata = try fixture.metadata(file)
+    XCTAssertEqual(metadata.completed, true)
+    XCTAssertEqual(metadata.identity, identity)
+    XCTAssertEqual(metadata.totalBytes, 10)
+    let progress = CompletionProgress()
+    // This endpoint rejects Range with 416; a successfully completed local stream needs no HTTP request.
+    let result = try await DownloadWorker.resumeTransfer(request: fixture.request("restart"), to: file, identity: identity) {
+      progress.append($0)
+    }
+    XCTAssertEqual(result, file)
+    XCTAssertEqual(progress.values, [1])
+    XCTAssertEqual(try fixture.requests().count, 1)
+    XCTAssertEqual(try Data(contentsOf: file), Data("abcdefghij".utf8))
+  }
+  func testCompletedMarkerWithWrongLengthIsInvalidatedBeforeFailedRetry() async throws {
+    let fixture = try DownloadHTTPFixture(); defer { fixture.stop() }
+    let file = fixture.folder.appendingPathComponent("truncated.m4s")
+    let identity = "aid:1:cid:2:video:80:codec:7:bw:1000"
+    try fixture.seed(file, bytes: "abc", total: 10, identity: identity, completed: true)
+    do {
+      _ = try await DownloadWorker.resumeTransfer(request: fixture.request("bad-range"), to: file, identity: identity)
+      XCTFail("Invalid Content-Range must still fail")
+    } catch DownloadFailure.invalidRange {}
+    XCTAssertNotEqual(try fixture.metadata(file).completed, true)
+    XCTAssertEqual(try Data(contentsOf: file), Data("abc".utf8))
+    _ = try await DownloadWorker.resumeTransfer(request: fixture.request("resume"), to: file, identity: identity)
+    XCTAssertEqual(try fixture.metadata(file).completed, true)
+    XCTAssertEqual(try Data(contentsOf: file), Data("abcdefghij".utf8))
+    // An oversized file must not bypass the existing 416 validation and restart.
+    try Data("abcdefghij-extra".utf8).write(to: file)
+    _ = try await DownloadWorker.resumeTransfer(request: fixture.request("restart"), to: file, identity: identity)
+    XCTAssertEqual(try fixture.requests().compactMap { $0["range"] }, ["bytes=3-", "bytes=3-", "bytes=16-", ""])
+    XCTAssertEqual(try Data(contentsOf: file), Data("abcdefghij".utf8))
+  }
+  func testCompletedMarkerDoesNotBypassIdentityValidatorOrLegacyChecks() async throws {
+    let fixture = try DownloadHTTPFixture(); defer { fixture.stop() }
+    let file = fixture.folder.appendingPathComponent("unproven.m4s")
+    let identity = "aid:1:cid:2:video:80:codec:7:bw:1000"
+    // Equal length + old metadata are not proof of successful completion; 416 without a
+    // matching validator still restarts instead of preserving these old bytes.
+    try fixture.seed(file, bytes: "oldoldold!", total: 10, etag: nil,
+      lastModified: "Mon, 12 Oct 2026 00:00:00 GMT", identity: identity)
+    _ = try await DownloadWorker.resumeTransfer(request: fixture.request("modified"), to: file, identity: identity)
+    XCTAssertEqual(try Data(contentsOf: file), Data("abcdefghij".utf8))
+    // Even a marked file with matching size is not reusable for a different identity.
+    try fixture.seed(file, bytes: "oldoldold!", total: 10, identity: identity, completed: true)
+    _ = try await DownloadWorker.resumeTransfer(request: fixture.request("resume"), to: file, identity: identity + ":other")
+    XCTAssertEqual(try Data(contentsOf: file), Data("abcdefghij".utf8))
+    try fixture.seed(file, bytes: "oldoldold!", total: 10, etag: nil, identity: identity, completed: true)
+    _ = try await DownloadWorker.resumeTransfer(request: fixture.request("resume"), to: file, identity: identity)
+    XCTAssertEqual(try Data(contentsOf: file), Data("abcdefghij".utf8))
+    // An unbound call must not inherit a bound sidecar's completion record.
+    _ = try await DownloadWorker.resumeTransfer(request: fixture.request("complete"), to: file)
+    XCTAssertNotEqual(try fixture.metadata(file).completed, true)
+    XCTAssertEqual(try fixture.requests().compactMap { $0["range"] }, ["bytes=10-", "", "", "", "bytes=10-"])
+  }
   func testBoundDownloadSafelyResetsUnboundLegacyMetadata() async throws {
     let old = Data(#"{"etag":"\"fixture\"","totalBytes":10}"#.utf8)
     XCTAssertNil(try JSONDecoder().decode(DownloadResumeMetadata.self, from: old).identity)
@@ -129,7 +197,8 @@ final class M7DownloadTests: XCTestCase {
     let fixture = try DownloadHTTPFixture(); defer { fixture.stop() }
     let file = fixture.folder.appendingPathComponent("short.m4s")
     let request = fixture.request("short")
-    let task = Task { try await DownloadWorker.resumeTransfer(request: request, to: file) }
+    let identity = "aid:1:cid:2:video:80:codec:7:bw:1000"
+    let task = Task { try await DownloadWorker.resumeTransfer(request: request, to: file, identity: identity) }
     defer { task.cancel() }
     // Do not close a tiny response before CFNetwork has delivered any delegate callbacks.
     // The server sends a realistic chunk and waits for acknowledgement of actual disk persistence.
@@ -139,7 +208,9 @@ final class M7DownloadTests: XCTestCase {
     do { _ = try await task.value; XCTFail("Truncated response must not succeed") }
     catch {}
     XCTAssertEqual(try Data(contentsOf: file), fixture.initialChunk)
-    _ = try await DownloadWorker.resumeTransfer(request: fixture.request("short"), to: file)
+    XCTAssertNotEqual(try fixture.metadata(file).completed, true)
+    _ = try await DownloadWorker.resumeTransfer(request: fixture.request("short"), to: file, identity: identity)
+    XCTAssertEqual(try fixture.metadata(file).completed, true)
     XCTAssertEqual(try Data(contentsOf: file), fixture.mediaPayload)
     let requests = try fixture.requests()
     XCTAssertEqual(requests.count, 2)
@@ -150,7 +221,8 @@ final class M7DownloadTests: XCTestCase {
     let fixture = try DownloadHTTPFixture(); defer { fixture.stop() }
     let file = fixture.folder.appendingPathComponent("slow.m4s")
     let request = fixture.request("slow")
-    let task = Task { try await DownloadWorker.resumeTransfer(request: request, to: file) }
+    let identity = "aid:1:cid:2:video:80:codec:7:bw:1000"
+    let task = Task { try await DownloadWorker.resumeTransfer(request: request, to: file, identity: identity) }
     defer { task.cancel() }
     try await fixture.waitForPartial(file)
     XCTAssertEqual(try Data(contentsOf: file), fixture.initialChunk)
@@ -159,7 +231,9 @@ final class M7DownloadTests: XCTestCase {
     catch is CancellationError {}
     XCTAssertEqual(try Data(contentsOf: file), fixture.initialChunk)
     try fixture.release("slow")
-    _ = try await DownloadWorker.resumeTransfer(request: fixture.request("slow"), to: file)
+    XCTAssertNotEqual(try fixture.metadata(file).completed, true)
+    _ = try await DownloadWorker.resumeTransfer(request: fixture.request("slow"), to: file, identity: identity)
+    XCTAssertEqual(try fixture.metadata(file).completed, true)
     XCTAssertEqual(try Data(contentsOf: file), fixture.mediaPayload)
     let requests = try fixture.requests()
     XCTAssertEqual(requests.count, 2)
@@ -300,10 +374,14 @@ private final class DownloadHTTPFixture: @unchecked Sendable {
     URLRequest(url: URL(string: "http://127.0.0.1:\(port)/\(path)?access_key=fixture-only")!)
   }
   func seed(_ destination: URL, bytes: String, total: Int64, etag: String? = "\"fixture\"",
-            lastModified: String? = nil, identity: String? = nil) throws {
+            lastModified: String? = nil, identity: String? = nil, completed: Bool? = nil) throws {
     try Data(bytes.utf8).write(to: destination)
-    try JSONEncoder().encode(DownloadResumeMetadata(etag: etag, lastModified: lastModified, totalBytes: total, identity: identity))
-      .write(to: destination.appendingPathExtension("resume.json"))
+    var metadata = DownloadResumeMetadata(etag: etag, lastModified: lastModified, totalBytes: total, identity: identity)
+    metadata.completed = completed
+    try JSONEncoder().encode(metadata).write(to: destination.appendingPathExtension("resume.json"))
+  }
+  func metadata(_ destination: URL) throws -> DownloadResumeMetadata {
+    try JSONDecoder().decode(DownloadResumeMetadata.self, from: Data(contentsOf: destination.appendingPathExtension("resume.json")))
   }
   func requests() throws -> [[String: String]] {
     let log = try String(contentsOf: folder.appendingPathComponent("requests.jsonl"), encoding: .utf8)

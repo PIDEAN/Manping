@@ -3,6 +3,7 @@ import XCTest
 
 @testable import ManpingCore
 
+#if DEBUG
 private struct BoundaryCredentials: AuthCredentialStore {
   func load() -> [HTTPCookie] { LiveContractFixture.cookies(identity: .appAuthorized) }
   func save(_ cookies: [HTTPCookie]) {}
@@ -43,6 +44,7 @@ private actor DispatchGate {
     continuation = nil
   }
 }
+#endif
 
 /// A public-delivery identity callback that reports early completion instead of hanging if
 /// the outer check is accidentally removed. Its suspension ignores cancellation deliberately.
@@ -89,6 +91,9 @@ final class LiveSessionBoundaryTests: XCTestCase, @unchecked Sendable {
       accountMid: state == .needsLogin ? nil : 900001, roomID: 5000, anchorID: 900010,
       generation: generation)
   }
+
+  #if DEBUG
+  // BiliService exposes the transport handoff suspension only in Debug.
   func testLiveTransportTaskRechecksPaidLifetimeIdentityAndCancellationAfterDispatchBarrier()
     async throws
   {
@@ -167,6 +172,8 @@ final class LiveSessionBoundaryTests: XCTestCase, @unchecked Sendable {
       XCTAssertTrue(requests.isEmpty, change)
     }
   }
+  #endif
+
   func testReadPublicDeliveryRechecksAnonymousBindingIdentityAndCancellation() async throws {
     try await assertDeliveryBoundary(following: false)
   }

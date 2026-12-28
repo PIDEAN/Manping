@@ -66,6 +66,9 @@ public final class MediaRelay: @unchecked Sendable {
     let issued: [URL]
     let retryBudget: RelayRetryBudget
     var expiredStatus = 0
+    var deliveredBytes = 0
+    var lastSend = 0.0
+    var lastFailure = -Double.infinity
     var totalLength: Int?
     var contentType = "video/mp4"
     var inflight: [Int: Task<Data, Error>] = [:]
@@ -91,6 +94,9 @@ public final class MediaRelay: @unchecked Sendable {
   private let cacheLimit: Int
   /// A soft budget for starting retries, not a deadline for an already active transfer.
   private let retryStartBudget: Duration
+  private let hedgeWait: @Sendable (TimeInterval) async -> Void
+  private let hedgeEvaluated: @Sendable () -> Void
+  private let beforePrimaryLaunch: @Sendable (MediaRelay) -> Void
   private let queue = DispatchQueue(label: "io.github.pidean.manping.media-relay")
   private let lock = NSLock()
   private var listener: NWListener?
@@ -116,10 +122,20 @@ public final class MediaRelay: @unchecked Sendable {
 
   /// mpv keeps its own demuxer cache of everything the relay delivers, so the relay only needs
   /// room for the prefetch window (at most 8 chunks) plus a little slack for short seeks.
-  public init(fetcher: CDNRangeFetching, chunkSize: Int = 1 << 20, cacheLimit: Int = 48 << 20,
+  public convenience init(fetcher: CDNRangeFetching, chunkSize: Int = 1 << 20, cacheLimit: Int = 48 << 20,
     retryStartBudget: Duration = .seconds(45)) {
+    self.init(fetcher: fetcher, chunkSize: chunkSize, cacheLimit: cacheLimit, retryStartBudget: retryStartBudget,
+      hedgeWait: { try? await Task.sleep(nanoseconds: UInt64($0 * 1_000_000_000)) }, hedgeEvaluated: {})
+  }
+
+  init(fetcher: CDNRangeFetching, chunkSize: Int, cacheLimit: Int = 48 << 20,
+    retryStartBudget: Duration = .seconds(45), hedgeWait: @escaping @Sendable (TimeInterval) async -> Void,
+    hedgeEvaluated: @escaping @Sendable () -> Void,
+    beforePrimaryLaunch: @escaping @Sendable (MediaRelay) -> Void = { _ in }) {
     self.fetcher = fetcher; self.chunkSize = chunkSize; self.cacheLimit = cacheLimit
     self.retryStartBudget = max(.zero, retryStartBudget)
+    self.hedgeWait = hedgeWait; self.hedgeEvaluated = hedgeEvaluated
+    self.beforePrimaryLaunch = beforePrimaryLaunch
   }
 
   deinit { listener?.cancel() }
@@ -181,6 +197,67 @@ public final class MediaRelay: @unchecked Sendable {
     lock.withLock {
       urls.compactMap { $0.pathComponents.count >= 3 ? sources[$0.pathComponents[2]]?.expiredStatus : nil }
         .first(where: { $0 != 0 }) ?? 0
+    }
+  }
+
+  private static func localToken(_ url: URL) -> String? {
+    let path = url.pathComponents
+    return path.count == 4 && path[1] == "r" ? path[2] : nil
+  }
+
+  /// Successful loopback GET body sends only. This does not imply demux or playback progress.
+  /// A missing or expired member invalidates the entire video/audio observation.
+  public func deliveredBytes(for urls: [URL]) -> Int? {
+    guard !urls.isEmpty else { return nil }
+    let tokens = urls.compactMap(Self.localToken)
+    guard tokens.count == urls.count else { return nil }
+    return lock.withLock {
+      var bytes = 0
+      for token in tokens {
+        guard let source = sources[token], source.expiredStatus == 0 else { return nil }
+        bytes += source.deliveredBytes
+      }
+      return bytes
+    }
+  }
+
+  package struct Delivery: Sendable {
+    package let bytes: Int
+    package let lastSend: Double
+    package let fullyCached: Bool
+
+    package init(bytes: Int, lastSend: Double, fullyCached: Bool = false) {
+      self.bytes = bytes; self.lastSend = lastSend; self.fullyCached = fullyCached
+    }
+  }
+
+  /// Inspect both tracks under one lock only during a stall. A successful parallel chunk can
+  /// clear expiredStatus, but must not conceal failures during the six-second retry window.
+  package func recoveryDelivery(for urls: [URL]) -> [Delivery]? {
+    let tokens = urls.compactMap(Self.localToken)
+    guard (1...2).contains(urls.count), tokens.count == urls.count,
+      Set(tokens).count == tokens.count else { return nil }
+    return lock.withLock {
+      let now = ProcessInfo.processInfo.systemUptime
+      var result: [Delivery] = []
+      for (index, token) in tokens.enumerated() {
+        guard let source = sources[token], !source.cancelled, source.expiredStatus == 0,
+          !source.retryBudget.exhausted, now - source.lastFailure > 6 else { return nil }
+        result.append(Delivery(bytes: source.deliveredBytes, lastSend: source.lastSend,
+          fullyCached: index == 1 && fullyCached(source)))
+      }
+      return result
+    }
+  }
+
+  /// Call with the lock held. Bound work by resident data, even for a bogus Content-Range.
+  private func fullyCached(_ source: Source) -> Bool {
+    guard source.deliveredBytes > 0, let total = source.totalLength, total > 0,
+      total <= cacheLimit, total <= cacheBytes else { return false }
+    let count = (total - 1) / chunkSize + 1
+    guard count <= cache.count else { return false }
+    return (0..<count).allSatisfy { index in
+      cache[cacheKey(source, index)]?.count == min(chunkSize, total - index * chunkSize)
     }
   }
 
@@ -392,7 +469,16 @@ public final class MediaRelay: @unchecked Sendable {
       let offset = position - index * chunkSize
       guard offset < data.count else { return }
       let length = min(data.count - offset, end - position + 1)
-      guard await send(connection, data.subdata(in: offset..<(offset + length))) else { return }
+      guard await send(connection, data.subdata(in: offset..<(offset + length))) else {
+        lock.withLock { source.lastFailure = ProcessInfo.processInfo.systemUptime }
+        return
+      }
+      lock.withLock {
+        if !source.cancelled {
+          source.deliveredBytes += length
+          source.lastSend = ProcessInfo.processInfo.systemUptime
+        }
+      }
       position += length
     }
   }
@@ -553,7 +639,7 @@ public final class MediaRelay: @unchecked Sendable {
         lock.withLock {
           source.expiredStatus = 0
           if source.totalLength == nil { source.totalLength = total }
-          if let type, type.hasPrefix("video") || type.hasPrefix("audio") { source.contentType = type }
+          if let type = Self.safeMediaContentType(type) { source.contentType = type }
         }
         return data
       }
@@ -572,6 +658,14 @@ public final class MediaRelay: @unchecked Sendable {
       attempt += 1
     }
     throw RelayError.allOriginsFailed
+  }
+
+  /// Never copy control characters from an upstream value into the relay's HTTP header.
+  static func safeMediaContentType(_ type: String?) -> String? {
+    guard let type, type.unicodeScalars.allSatisfy({ $0.value >= 0x20 && $0.value < 0x7f }) else { return nil }
+    let normalized = type.lowercased()
+    guard normalized.hasPrefix("video/") || normalized.hasPrefix("audio/") else { return nil }
+    return type
   }
 
   private struct HedgeOutcome {
@@ -594,54 +688,63 @@ public final class MediaRelay: @unchecked Sendable {
     var outcome = HedgeOutcome()
     await withTaskGroup(of: Attempt.self) { group in
       // `pick` already reserved the in-flight slot; `record` releases it.
-      func launch(_ origin: Origin) {
-        let transport: CDNRangeFetching? = lock.withLock {
-          guard permits(origin) else { return nil }
-          return origin.proxied ? proxyFetcher : fetcher
+      func launch(_ origin: Origin, isHedge: Bool = false) -> Bool {
+        let available = lock.withLock {
+          permits(origin) && !source.cancelled && (!origin.proxied || proxyFetcher != nil)
         }
-        guard let url = url(for: origin, source: source), let transport else {
-          lock.withLock {
-            if var state = hostStates[origin.key] { state.inflight = max(0, state.inflight - 1); hostStates[origin.key] = state }
+        guard let url = url(for: origin, source: source), available else {
+          releaseReservation(origin.key)
+          return false
+        }
+        let added = group.addTaskUnlessCancelled {
+          // The route may have disappeared while the task was being scheduled. Count a hedge
+          // only at the actual fetch boundary, and always release its reserved slot.
+          let transport: CDNRangeFetching? = self.lock.withLock {
+            guard !Task.isCancelled, !source.cancelled, self.permits(origin) else { return nil }
+            guard let transport = origin.proxied ? self.proxyFetcher : self.fetcher else { return nil }
+            if isHedge { self.hedges += 1 }
+            return transport
           }
-          return
-        }
-        group.addTask {
-          guard !Task.isCancelled, self.lock.withLock({ self.permits(origin) }) else {
+          guard let transport else {
             return .done(origin.key, CDNFetchOutcome(status: 0, data: Data(), ttfbMs: 0,
               durationMs: 0, totalLength: nil, contentType: nil, error: "已取消"))
           }
           return .done(origin.key, await transport.fetch(url, range: range, timeout: timeout))
         }
+        if !added { releaseReservation(origin.key) }
+        return added
       }
-      launch(primary)
+      beforePrimaryLaunch(self)
+      var running = launch(primary) ? 1 : 0
+      guard running > 0 else { return }
       group.addTask {
-        try? await Task.sleep(nanoseconds: UInt64(hedgeAfter * 1_000_000_000))
+        await self.hedgeWait(hedgeAfter)
         return .timer
       }
-      var running = 1
       var hedged = false
       while running > 0, let next = await group.next() {
         switch next {
         case .timer:
-          guard !hedged, outcome.success == nil,
+          defer { hedgeEvaluated() }
+          guard !hedged, outcome.success == nil, outcome.unsatisfiable == nil,
+            !Task.isCancelled,
             let backup = pick(origins, excluding: excluded.union([primary.key])) else { continue }
-          hedged = true; running += 1
-          lock.withLock { hedges += 1 }
-          launch(backup)
+          hedged = true
+          if launch(backup, isHedge: true) { running += 1 }
         case .done(let key, let result):
           running -= 1
-          record(key, result: result, expectedBytes: range.count)
-          if [403, 410].contains(result.status) { lock.withLock { source.expiredStatus = result.status } }
+          // Only an exact window counts: the full chunk, or exactly the bytes left before EOF.
+          let complete = result.ok && (result.data.count == range.count
+            || (result.totalLength.map { $0 > range.lowerBound && range.upperBound >= $0 - 1
+              && result.data.count == $0 - range.lowerBound } ?? false))
+          record(key, result: result, source: source, complete: complete)
           if outcome.success != nil || outcome.unsatisfiable != nil { continue }
           if result.status == 416 {
             outcome.unsatisfiable = .some(result.totalLength)
             group.cancelAll()
             continue
           }
-          // Only an exact window counts: the full chunk, or exactly the bytes left before EOF.
-          let complete = result.data.count == range.count
-            || (result.totalLength.map { range.upperBound >= $0 - 1 && result.data.count == $0 - range.lowerBound } ?? false)
-          if result.ok, complete {
+          if complete {
             // Cancel the loser but keep draining so its in-flight count is released.
             outcome.success = (result.data, result.totalLength, result.contentType)
             group.cancelAll()
@@ -655,8 +758,18 @@ public final class MediaRelay: @unchecked Sendable {
     return outcome
   }
 
-  private func record(_ key: String, result: CDNFetchOutcome, expectedBytes: Int) {
+  private func releaseReservation(_ key: String) {
     lock.withLock {
+      if var state = hostStates[key] { state.inflight = max(0, state.inflight - 1); hostStates[key] = state }
+    }
+  }
+
+  private func record(_ key: String, result: CDNFetchOutcome, source: Source, complete: Bool) {
+    lock.withLock {
+      if result.status == 403 || result.status == 410 { source.expiredStatus = result.status }
+      if !complete, result.status != 416, result.error != "已取消" {
+        source.lastFailure = ProcessInfo.processInfo.systemUptime
+      }
       var state = hostStates[key] ?? HostState(bytesPerSecond: 2_000_000)
       state.inflight = max(0, state.inflight - 1)
       let now = Date()

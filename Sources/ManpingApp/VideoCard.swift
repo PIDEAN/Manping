@@ -66,6 +66,8 @@ struct VideoContextMenu: View {
 
 struct VideoCard: View {
   let video: Video
+  /// Only collection rows add a long absolute date after the play count.
+  var showsAddedDate = false
   var action: () -> Void
   /// Page-specific items appended to the context menu.
   var menuExtra: AnyView? = nil
@@ -76,7 +78,7 @@ struct VideoCard: View {
       Button(action: action) {
         VStack(alignment: .leading, spacing: Theme.cardTitleGap) {
           Color.clear.aspectRatio(16 / 9, contentMode: .fit)
-            .overlay { CachedImage(url: video.cover) }
+            .overlay { GridCover(url: video.cover) }
             .overlay(alignment: .topLeading) {
               if let reason = video.recommendationReason, !reason.isEmpty {
                 RecommendBadge(text: reason).padding(8).padding(.trailing, 40)
@@ -92,21 +94,21 @@ struct VideoCard: View {
         }.contentShape(Rectangle())
       }.buttonStyle(CardPressStyle()).accessibilityLabel("播放 \(video.title)，\(video.author)")
         .demoAnchor("card.\(video.title)")
-      CardMetadataLine(author: video.author, authorID: video.authorID, rest: metadata, action: action)
+      let plays = video.viewsText ?? Self.plays(video.views)
+      CardMetadataLine(author: video.author, authorID: video.authorID, rest: metadata(plays),
+        compactRest: showsAddedDate && video.subtitle?.isEmpty == false ? plays : nil, action: action)
     }.cardHover()
       .contextMenu { VideoContextMenu(video: video, extra: menuExtra) }
   }
 
   /// 「播放 · 时间」 after the UP 主; the subtitle stands in for the time when the feed gives one.
-  private var metadata: String {
-    var parts: [String] = []
-    parts.append(video.viewsText ?? Self.plays(video.views))
+  private func metadata(_ plays: String) -> String {
     if let subtitle = video.subtitle, !subtitle.isEmpty {
-      parts.append(subtitle)
+      return plays + " · " + subtitle
     } else if let publishedAt = video.publishedAt, publishedAt > 0 {
-      parts.append(Self.relative.localizedString(for: Date(timeIntervalSince1970: Double(publishedAt)), relativeTo: .now))
+      return plays + " · " + Self.relative.localizedString(for: Date(timeIntervalSince1970: Double(publishedAt)), relativeTo: .now)
     }
-    return parts.joined(separator: " · ")
+    return plays
   }
 
   /// 「523 播放」「12.4 万播放」: a space between digits and Chinese, none after 万.
@@ -128,6 +130,7 @@ struct CardMetadataLine: View {
   let author: String
   let authorID: Int64?
   let rest: String
+  var compactRest: String? = nil
   let action: () -> Void
   @Environment(\.cardActions) private var actions
   @Environment(\.colorScheme) private var scheme
@@ -141,10 +144,21 @@ struct CardMetadataLine: View {
           Text(author).foregroundStyle(Theme.tertiaryText(scheme))
         }
       }
-      Button(action: action) {
-        Text((author.isEmpty || rest.isEmpty ? "" : " · ") + rest).foregroundStyle(Theme.tertiaryText(scheme))
-          .frame(maxWidth: .infinity, alignment: .leading).contentShape(Rectangle())
-      }.buttonStyle(.plain).accessibilityHidden(true)
+      // The main play button already handles keyboard and VoiceOver activation. The rest
+      // of this line extends its pointer target without adding another focusable button.
+      let separator = author.isEmpty || rest.isEmpty ? "" : " · "
+      Group {
+        if let compactRest {
+          ViewThatFits(in: .horizontal) {
+            Text(separator + rest)
+            Text(separator + compactRest)
+          }.help(rest)
+        } else {
+          Text(separator + rest)
+        }
+      }.foregroundStyle(Theme.tertiaryText(scheme))
+        .frame(maxWidth: .infinity, alignment: .leading).contentShape(Rectangle())
+        .onTapGesture(perform: action).accessibilityHidden(true)
     }.font(Theme.Font.caption.monospacedDigit()).lineLimit(1)
   }
 }

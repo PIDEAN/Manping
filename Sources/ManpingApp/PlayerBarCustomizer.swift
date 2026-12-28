@@ -129,8 +129,9 @@ struct PlayerBarCustomizer: View {
 
   private var header: some View {
     HStack(alignment: .firstTextBaseline, spacing: 14) {
-      Text("拖动排序，拖进来添加，拖出去移除；放在图标上替换，放在两个图标之间插入。")
-        .font(Theme.Font.caption).foregroundStyle(Theme.secondaryText(scheme)).lineLimit(1)
+      Text("拖动排序，拖入添加，拖出移除。放在图标上替换，放在间隙插入。")
+        .font(Theme.Font.caption).foregroundStyle(Theme.secondaryText(scheme)).lineLimit(2)
+        .fixedSize(horizontal: false, vertical: true)
       Spacer(minLength: 0)
       Button("恢复默认") { withAnimation(.spring(duration: 0.25)) { store.reset() } }
         .buttonStyle(AppButtonStyle(size: .small)).disabled(store.isDefault)

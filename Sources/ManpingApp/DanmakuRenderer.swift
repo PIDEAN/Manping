@@ -97,6 +97,37 @@ struct DanmakuScene: Sendable {
   var version: Int
 }
 
+/// A cover and uncover can both happen between display-link ticks. The old
+/// drawable must then be replaced even for an unchanged pause or an empty scene.
+struct DanmakuPresentation: Sendable {
+  private(set) var exposed = false
+  private(set) var revision = 0
+
+  mutating func setExposed(_ value: Bool) {
+    if exposed && !value { revision &+= 1 }
+    exposed = value
+  }
+
+  mutating func retryRestore(_ submitted: Int) {
+    if exposed && revision == submitted { revision &+= 1 }
+  }
+
+  enum Action {
+    case hidden, restore, normal
+    func needsDraw(onScreen: Bool, drawnEmpty: Bool, unchanged: Bool) -> Bool {
+      switch self {
+      case .hidden: false
+      case .restore: true
+      case .normal: (onScreen || !drawnEmpty) && !unchanged
+      }
+    }
+  }
+  func action(drawnRevision: Int) -> Action {
+    guard exposed else { return .hidden }
+    return revision == drawnRevision ? .normal : .restore
+  }
+}
+
 /// Renders danmaku on its own thread, paced by a CAMetalDisplayLink.
 ///
 /// Each frame asks the smooth media clock where playback will be at the frame's *presentation*
@@ -109,8 +140,18 @@ struct DanmakuScene: Sendable {
 /// transparent overlay stops changing, so the window server need not recomposite it every refresh.
 /// Clock, lanes and placement are the same either way.
 final class DanmakuEngine: NSObject, CAMetalDisplayLinkDelegate, @unchecked Sendable {
+  /// Only use CFRunLoop's thread-safe scheduling and wakeup calls across threads.
+  private struct RenderLoop: @unchecked Sendable {
+    private let loop = CFRunLoopGetCurrent()
+    func schedule(_ block: @escaping @Sendable () -> Void) {
+      CFRunLoopPerformBlock(loop, CFRunLoopMode.defaultMode.rawValue, block)
+      CFRunLoopWakeUp(loop)
+    }
+  }
   private struct Shared {
     var scene: DanmakuScene?
+    var presentation = DanmakuPresentation()
+    var renderLoop: RenderLoop?
     var stopped = false
     var renderFailed = false
   }
@@ -133,6 +174,7 @@ final class DanmakuEngine: NSObject, CAMetalDisplayLinkDelegate, @unchecked Send
   private var cache = GlyphCachePolicy()
   private var raster: GlyphRaster?
   private var drawnVersion = -1
+  private var drawnRevision = 0
   private var drawnClock: Double = -.infinity
   private var drawnEnabled = false
   /// The frame last presented had no line on it (true before the first present: nothing shows).
@@ -207,10 +249,12 @@ final class DanmakuEngine: NSObject, CAMetalDisplayLinkDelegate, @unchecked Send
       link.preferredFrameRateRange = CAFrameRateRange(minimum: 10, maximum: 10, preferred: 10)
       link.add(to: .current, forMode: .default)
       self.link = link
+      shared.withLock { $0.renderLoop = RenderLoop() }
       while !shared.withLock({ $0.stopped }) {
         _ = RunLoop.current.run(mode: .default, before: Date().addingTimeInterval(0.25))
       }
       link.invalidate()
+      shared.withLock { $0.renderLoop = nil }
       self.link = nil
     }
     thread.name = "io.github.pidean.manping.danmaku.render"
@@ -219,6 +263,23 @@ final class DanmakuEngine: NSObject, CAMetalDisplayLinkDelegate, @unchecked Send
   }
 
   func publish(_ scene: DanmakuScene) { shared.withLock { $0.scene = scene } }
+  func setExposed(_ exposed: Bool) {
+    let loop = shared.withLock { state -> RenderLoop? in
+      guard !state.stopped, state.presentation.exposed != exposed else { return nil }
+      state.presentation.setExposed(exposed)
+      return state.renderLoop
+    }
+    guard let loop else { return }
+    // Change the link only on its owning thread. Don't wait for the next 10 Hz
+    // idle tick to start requesting drawables at the current screen's rate.
+    loop.schedule { [weak self] in
+      guard let self else { return }
+      let (scene, exposed) = shared.withLock {
+        ($0.stopped ? nil : $0.scene, $0.presentation.exposed)
+      }
+      if let scene { adaptRate(active: exposed, scene: scene) }
+    }
+  }
   func stop() { shared.withLock { $0.stopped = true } }
 
   /// Peak frame cost since the previous call (per-second sampling in the debug report).
@@ -235,19 +296,33 @@ final class DanmakuEngine: NSObject, CAMetalDisplayLinkDelegate, @unchecked Send
   // MARK: Frame
 
   func metalDisplayLink(_ link: CAMetalDisplayLink, needsUpdate update: CAMetalDisplayLink.Update) {
-    let (scene, stopped, retry) = shared.withLock { state in
-      defer { state.renderFailed = false }
-      return (state.scene, state.stopped, state.renderFailed)
+    let (scene, presentation, retry) = shared.withLock { state in
+      defer { if state.presentation.exposed { state.renderFailed = false } }
+      return (state.stopped ? nil : state.scene, state.presentation, state.renderFailed)
     }
-    guard !stopped, var scene, scene.size.width > 0, scene.size.height > 0 else { return }
+    guard var scene, scene.size.width > 0, scene.size.height > 0 else { return }
     // Resolve the latest immutable source here, not during main-thread layout/publication.
     timelineCache.update(source: scene.timeline, scrollingDurationScale: DanmakuMotion.scrollingDurationScale(
       stageWidth: scene.size.width, maximumFPS: scene.maximumFPS))
     scene.timeline = timelineCache.timeline
-    if retry { invalidatePlan(); drawnEmpty = false; drawnVersion = -1 }
     let target = update.targetPresentationTimestamp
+    let action = presentation.action(drawnRevision: drawnRevision)
+    let current = clock.media(at: target)
+    if action == .hidden {
+      adaptRate(active: false, scene: scene)
+      // Warm CPU bitmaps only. Never advance the drawn state or submit a
+      // command buffer for a window with no opportunity to present.
+      if scene.enabled, let current {
+        let raster = GlyphRaster(
+          fontSize: scene.fontSize, scale: scene.scale, atlasSize: atlasSize,
+          style: scene.glyphStyle)
+        prefetch(scene: scene, media: current, raster: raster, includeCurrent: true)
+      }
+      return
+    }
+    if retry { invalidatePlan(); drawnEmpty = false; drawnVersion = -1 }
     let playing = clock.isRunning
-    let media = clock.media(at: target) ?? drawnClock
+    let media = current ?? (action == .restore ? -.infinity : drawnClock)
     let enabled = scene.enabled && media.isFinite
     // Lines on screen now; otherwise whether one enters before the link could speed up again.
     let onScreen = enabled && scene.timeline.hasVisible(at: media, speed: scene.speed)
@@ -258,7 +333,11 @@ final class DanmakuEngine: NSObject, CAMetalDisplayLinkDelegate, @unchecked Send
     adaptRate(active: enabled && playing && (onScreen || entering), scene: scene)
     // Nothing to show and the last presented frame is already empty: no clear, no present.
     // Glyphs for lines about to enter are still rendered ahead on the workshop.
-    if !onScreen, drawnEmpty {
+    let unchanged =
+      scene.version == drawnVersion && enabled == drawnEnabled
+      && (!enabled || media == drawnClock) && !pendingGlyphs
+    guard action.needsDraw(onScreen: onScreen, drawnEmpty: drawnEmpty, unchanged: unchanged) else {
+      guard !onScreen, drawnEmpty else { return }
       if enabled { prefetch(scene: scene, media: media, raster: prepareRaster(scene)) }
       drawnVersion = scene.version; drawnClock = media; drawnEnabled = enabled
       if playing {
@@ -268,12 +347,11 @@ final class DanmakuEngine: NSObject, CAMetalDisplayLinkDelegate, @unchecked Send
       }
       return
     }
-    // Nothing moved and nothing changed: keep the last frame on screen.
-    // Lines waiting for workshop glyphs keep the frame live until they can be drawn.
-    if scene.version == drawnVersion, enabled == drawnEnabled, !enabled || media == drawnClock, !pendingGlyphs { return }
     guard inFlight.wait(timeout: .now()) == .success else { noteSkipped(.inFlight); return }
     let started = CACurrentMediaTime()
-    let result = render(scene: scene, media: media, enabled: enabled, drawable: update.drawable, target: target, playing: playing)
+    let result = render(
+      scene: scene, media: media, enabled: enabled, drawable: update.drawable, target: target,
+      playing: playing, restoreRevision: action == .restore ? presentation.revision : nil)
     if result == .failed { inFlight.signal(); noteSkipped(.render); return }
     if result == .submitted { noteSkipped(.render) }
     let micros = Int((CACurrentMediaTime() - started) * 1_000_000)
@@ -283,7 +361,12 @@ final class DanmakuEngine: NSObject, CAMetalDisplayLinkDelegate, @unchecked Send
       stats["framePeakWindow"] = max(stats["framePeakWindow"] ?? 0, micros)
       stats["frameMicrosTotal", default: 0] += micros; stats["frameCount", default: 0] += 1
     }
-    if result == .presented { drawnVersion = scene.version; drawnClock = media; drawnEnabled = enabled }
+    if result == .presented {
+      drawnRevision = presentation.revision
+      drawnVersion = scene.version
+      drawnClock = media
+      drawnEnabled = enabled
+    }
   }
 
   private func noteSkipped(_ reason: DanmakuMotionProbe.SkipReason) {
@@ -327,7 +410,7 @@ final class DanmakuEngine: NSObject, CAMetalDisplayLinkDelegate, @unchecked Send
   private func rasterize(_ character: Character, slot: Int, atlas: MTLTexture, raster: GlyphRaster) -> Glyph {
     let bitmap = workshop.bitmap(character, raster: raster) ?? {
       rasterized += 1
-      return GlyphWorkshop.render(character, raster: raster)
+      return workshop.render(character, raster: raster)
     }()
     let x = (slot % raster.perRow) * raster.cell
     let y = (slot / raster.perRow) * raster.cell
@@ -368,12 +451,20 @@ final class DanmakuEngine: NSObject, CAMetalDisplayLinkDelegate, @unchecked Send
 
   /// Hands the workshop the glyphs of lines entering within the next few seconds, so their
   /// bitmaps are ready before any frame needs them. Re-runs every half second of media time.
-  private func prefetch(scene: DanmakuScene, media: Double, raster: GlyphRaster) {
-    guard scene.enabled, scene.version != prefetchVersion || media + prefetchWindow / 2 > prefetchedUntil || media < prefetchedUntil - prefetchWindow
+  private func prefetch(
+    scene: DanmakuScene, media: Double, raster: GlyphRaster, includeCurrent: Bool = false
+  ) {
+    guard scene.enabled, media.isFinite,
+      scene.version != prefetchVersion || media + prefetchWindow / 2 > prefetchedUntil
+        || media < prefetchedUntil - prefetchWindow
     else { return }
     prefetchVersion = scene.version; prefetchedUntil = media + prefetchWindow
     let upcoming = scene.timeline.visible(at: media + prefetchWindow, speed: scene.speed).prefix(400)
     workshop.request(Set(upcoming.flatMap { Array($0.comment.text) }), raster: raster)
+    if includeCurrent {
+      let current = scene.timeline.visible(at: media, speed: scene.speed).prefix(scene.lineLimit)
+      workshop.request(Set(current.flatMap { Array($0.comment.text) }), raster: raster)
+    }
   }
 
   /// Plans the glyph atlas for the lines on screen and those about to enter. Runs only when a
@@ -440,8 +531,10 @@ final class DanmakuEngine: NSObject, CAMetalDisplayLinkDelegate, @unchecked Send
 
   private enum RenderResult { case failed, submitted, presented }
   /// A submitted blit without a drawable present must not advance the drawn-frame state.
-  private func render(scene: DanmakuScene, media: Double, enabled: Bool, drawable: CAMetalDrawable,
-    target: Double, playing: Bool) -> RenderResult {
+  private func render(
+    scene: DanmakuScene, media: Double, enabled: Bool, drawable: CAMetalDrawable,
+    target: Double, playing: Bool, restoreRevision: Int?
+  ) -> RenderResult {
     guard let command = commandQueue.makeCommandBuffer() else { return .failed }
     let visible = enabled
       ? Array(scene.timeline.visible(at: media, speed: scene.speed).prefix(scene.lineLimit)) : []
@@ -656,6 +749,10 @@ final class DanmakuEngine: NSObject, CAMetalDisplayLinkDelegate, @unchecked Send
         guard presented.presentedTime > 0 else {
           statistics.withLock { $0["frameNotPresented", default: 0] += 1 }
           DanmakuMotionProbe.skipped(.unconfirmedPresent)
+          // A paused or empty overlay might otherwise never submit another frame.
+          if let restoreRevision {
+            shared.withLock { $0.presentation.retryRestore(restoreRevision) }
+          }
           return
         }
         statistics.withLock { $0["framePresented", default: 0] += 1 }
@@ -807,6 +904,7 @@ final class DanmakuView: NSView {
   }
   /// Settings, comments toggle, power state or the timeline changed.
   func refreshPreferences() { publish() }
+  func setExposed(_ exposed: Bool) { engine?.setExposed(exposed) }
   func timelineChanged() { publish() }
   private func publish() {
     guard !stopped, let engine else { return }
@@ -815,7 +913,7 @@ final class DanmakuView: NSView {
     let fit = (window as? DanmakuFitting)?.danmakuFit
     let maximumFPS = window?.screen?.maximumFramesPerSecond ?? 60
     engine.publish(DanmakuScene(
-      timeline: model.timeline, enabled: model.commentsEnabled,
+      timeline: model.timeline, enabled: model.danmakuEnabled,
       fontSize: fit?.fontSize(model.danmakuFontSize, height: bounds.height) ?? model.danmakuFontSize,
       opacity: model.danmakuOpacity, glyphStyle: model.danmakuGlyphStyle.resolved(maximumFPS: maximumFPS), speed: model.danmakuSpeed,
       area: fit.map { min(model.danmakuArea, $0.area) } ?? model.danmakuArea,
@@ -866,7 +964,7 @@ final class GlyphWorkshop: @unchecked Sendable {
     queue.async { [self] in
       for character in work {
         guard state.withLock({ $0.raster == raster }) else { return }
-        let bitmap = Self.render(character, raster: raster)
+        let bitmap = render(character, raster: raster)
         state.withLock { s in
           guard s.raster == raster else { return }
           s.ready[character] = bitmap; s.queued.remove(character)
@@ -875,23 +973,39 @@ final class GlyphWorkshop: @unchecked Sendable {
     }
   }
 
-  private static func font(size: CGFloat) -> CTFont {
-    let base = CTFontCreateUIFontForLanguage(.system, size, nil)!
-    let traits = [kCTFontWeightTrait: NSFont.Weight.semibold.rawValue] as CFDictionary
-    let descriptor = CTFontDescriptorCreateCopyWithAttributes(CTFontCopyFontDescriptor(base),
-      [kCTFontTraitsAttribute: traits] as CFDictionary)
-    return CTFontCreateWithFontDescriptor(descriptor, size, nil)
+  // The queue and the render thread share immutable CoreText fonts. Keep only the latest
+  // pixel size so switching styles at the same size can reuse the font without retaining
+  // every size the user ever selects.
+  private struct CachedFont: @unchecked Sendable {
+    let size: Int
+    let font: CTFont
+  }
+  private let fontCache = OSAllocatedUnfairLock(initialState: nil as CachedFont?)
+  private let colorSpace = CGColorSpaceCreateDeviceRGB()
+
+  private func font(pixelSize: Int) -> CTFont {
+    fontCache.withLock { cached in
+      if let cached, cached.size == pixelSize { return cached }
+      let size = CGFloat(pixelSize)
+      let base = CTFontCreateUIFontForLanguage(.system, size, nil)!
+      let traits = [kCTFontWeightTrait: NSFont.Weight.semibold.rawValue] as CFDictionary
+      let descriptor = CTFontDescriptorCreateCopyWithAttributes(CTFontCopyFontDescriptor(base),
+        [kCTFontTraitsAttribute: traits] as CFDictionary)
+      let font = CachedFont(size: pixelSize, font: CTFontCreateWithFontDescriptor(descriptor, size, nil))
+      cached = font
+      return font
+    }.font
   }
 
   /// One glyph cell: CoreText and CoreGraphics only, safe on any thread.
-  fileprivate static func render(_ character: Character, raster: GlyphRaster) -> Bitmap {
+  func render(_ character: Character, raster: GlyphRaster) -> Bitmap {
     let cell = raster.cell
     let size = CGFloat(raster.pixelFontSize)
     // CJK glyphs are built from overlapping contours. Stroking on top of the fill would draw
     // every interior contour edge as a black seam, so the outline goes down first (a 2pt
     // stroke-only pass, about 8% at 24pt) and the white fill covers its inner half: what
     // remains is a clean 1pt outline outside the ink.
-    let font = font(size: size)
+    let font = font(pixelSize: raster.pixelFontSize)
     let black = CGColor(gray: 0, alpha: 1), white = CGColor(gray: 1, alpha: 1)
     let outline = CTLineCreateWithAttributedString(NSAttributedString(string: String(character), attributes: [
       NSAttributedString.Key(kCTFontAttributeName as String): font,
@@ -907,7 +1021,7 @@ final class GlyphWorkshop: @unchecked Sendable {
     pixels.withUnsafeMutableBytes { bytes in
       if let context = CGContext(
         data: bytes.baseAddress, width: cell, height: cell, bitsPerComponent: 8,
-        bytesPerRow: cell * 4, space: CGColorSpaceCreateDeviceRGB(),
+        bytesPerRow: cell * 4, space: colorSpace,
         bitmapInfo: CGImageAlphaInfo.premultipliedFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue)
       {
         context.setAllowsFontSmoothing(false)
@@ -920,14 +1034,14 @@ final class GlyphWorkshop: @unchecked Sendable {
         if raster.style == .shadow {
           context.setShadow(offset: CGSize(width: 0, height: -raster.scale), blur: 3 * raster.scale,
             color: CGColor(gray: 0, alpha: 0.6))
+          context.beginTransparencyLayer(auxiliaryInfo: nil)
         }
-        context.beginTransparencyLayer(auxiliaryInfo: nil)
         context.setLineJoin(.round)
         context.textPosition = CGPoint(x: raster.pad, y: raster.baseline)
         CTLineDraw(outline, context)
         context.textPosition = CGPoint(x: raster.pad, y: raster.baseline)
         CTLineDraw(line, context)
-        context.endTransparencyLayer()
+        if raster.style == .shadow { context.endTransparencyLayer() }
       }
     }
     return Bitmap(pixels: pixels, advance: max(Float(raster.scale) * 3, width))

@@ -251,11 +251,8 @@ extension LiveChatLine {
   public var inlineEmotes: [RPCEmote] {
     guard case .object(let entries) = emotes else { return [] }
     return entries.sorted { $0.key < $1.key }.compactMap { token, value in
-      guard let url = value["url"].string,
-        let data = try? JSONEncoder().encode(
-          ["text": token, "image": url])
-      else { return nil }
-      return try? JSONDecoder().decode(RPCEmote.self, from: data)
+      guard let url = value["url"].string, let image = URL(string: url) else { return nil }
+      return RPCEmote(text: token, image: image)
     }
   }
 }

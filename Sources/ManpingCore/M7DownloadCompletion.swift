@@ -38,6 +38,42 @@ public enum DownloadCompletion {
     }
   }
 
+  /// A disconnected volume can block even a metadata lookup. Keep it off the UI actor.
+  public static func prepareDirectory(_ directory: URL) async throws -> URL {
+    try await utility {
+      let destination = try local(directory).resolvingSymlinksInPath()
+      do { try FileManager.default.createDirectory(at: destination, withIntermediateDirectories: true) }
+      catch { throw DownloadFailure.disk("创建下载目录", error) }
+      return destination
+    }
+  }
+
+  public struct Destination: Hashable, Sendable {
+    fileprivate let device: dev_t
+    fileprivate let directory: ino_t
+    fileprivate let name: String
+  }
+
+  /// Compare aliases of the same directory by file identity and use the volume's name rules.
+  /// This is only a preflight. Publication still uses RENAME_EXCL.
+  public static func checkDestination(_ output: URL) async throws -> Destination {
+    try await utility {
+      let file = try local(output)
+      guard try inspect(file) == nil else { throw DownloadFailure.outputExists }
+      let parent = file.deletingLastPathComponent()
+      var info = stat()
+      guard fstatat(AT_FDCWD, parent.path, &info, 0) == 0 else {
+        throw DownloadFailure.disk(operation: "读取保存目录", code: Int(errno))
+      }
+      guard info.st_mode & S_IFMT == S_IFDIR else { throw DownloadCompletionFailure.invalidPaths }
+      let volume = try? parent.resourceValues(forKeys: [.volumeSupportsCaseSensitiveNamesKey])
+      let name = file.lastPathComponent
+      return Destination(
+        device: info.st_dev, directory: info.st_ino,
+        name: volume?.volumeSupportsCaseSensitiveNames == false ? name.lowercased() : name)
+    }
+  }
+
   public static func publish(staged: URL, to output: URL, checkpoint: URL) async throws -> URL {
     try await utility {
       let staged = try local(staged); let output = try local(output); let checkpoint = try local(checkpoint)

@@ -193,7 +193,7 @@ import SwiftUI
       }
       if ["--perf-anonymous-bvid", "--perf-anonymous-live", "--perf-anonymous-seconds", "--perf-audio-driver", "--perf-audio-buffer", "--perf-cache-pause-wait",
         "--perf-scroll", "--perf-play-local", "--perf-media", "--perf-memory-iterations", "--perf-memory-ack-dir",
-        "--perf-danmaku", "--perf-source-fps", "--perf-network", "--perf-network-seconds", "--perf-network-backup", "--perf-network-refresh", "--perf-network-third", "--perf-network-refresh-backup",
+        "--perf-danmaku", "--perf-source-fps", "--perf-network", "--perf-network-audio", "--perf-network-seconds", "--perf-network-backup", "--perf-network-refresh", "--perf-network-third", "--perf-network-refresh-backup",
         "--perf-network-hide-seconds", "--perf-network-hidden-reload-at", "--perf-network-node-policy",
         "--perf-scroll-hz", "--perf-scroll-seconds", "--perf-scroll-speed", "--perf-covers", "--perf-pointer"].contains(args[index]), index + 1 < args.count {
         index += 2; continue
@@ -378,6 +378,7 @@ import SwiftUI
       contentRect: NSRect(x: 0, y: 0, width: 1280, height: 850),
       styleMask: [.titled, .closable, .miniaturizable, .resizable], backing: .buffered, defer: false
     )
+    window.collectionBehavior.insert(.primary)
     window.title = model.usesUIFixtures ? "满屏 · 本地样本" : "满屏"
     window.minSize = NSSize(width: 900, height: 600)
     window.titlebarAppearsTransparent = true
@@ -472,7 +473,7 @@ import SwiftUI
     #endif
     if options.requested {
       model.selected = Video(bvid: "local-diagnostic", title: "媒体关键链路验证")
-      model.player.timeline = DanmakuTimeline(
+      model.player.replaceDanmaku(
         comments: (0..<60).map {
           DanmakuComment(time: Double($0) / 3, text: "媒体时钟弹幕 \($0) · 原生 Metal")
         })
@@ -482,7 +483,7 @@ import SwiftUI
           String(
             (0..<128).compactMap { UnicodeScalar(0x4e00 + row * 128 + $0).map(Character.init) })
         }
-        model.player.timeline = DanmakuTimeline(
+        model.player.replaceDanmaku(
           comments: (0..<48).map { index in
             DanmakuComment(time: Double(index / 8) * 1.5, mode: 5, text: lines[index % 16])
           }, lanes: 8, duration: 1.5)
@@ -1024,32 +1025,33 @@ import SwiftUI
   // the menu does: an open still loading keeps it where the user put it.
   func windowWillEnterFullScreen(_ notification: Notification) {
     model.userPlacedPicture()
-    fullScreen.willEnter(window)
+    fullScreen.willEnter()
   }
   func windowWillExitFullScreen(_ notification: Notification) {
     model.userPlacedPicture()
-    fullScreen.willExit()
+    fullScreen.willExit(playerDisplayID: model.showsPlayerInMainWindow ? window.screen?.cgDirectDisplayID : nil,
+      frontmost: window.isKeyWindow && NSApp.isActive)
   }
-  /// The playback page enters and leaves full screen with its own live animation; other pages
-  /// keep the system transition.
-  private lazy var fullScreen = PlayerFullScreenTransition(
-    showsPlayer: { [unowned self] in model.showsPlayerInMainWindow },
-    setFullScreen: { [unowned self] in model.setWindowFullScreen($0, detached: false) })
-  func customWindowsToEnterFullScreen(for window: NSWindow) -> [NSWindow]? { fullScreen.customWindowsToEnter(window) }
+  private lazy var fullScreen = PlayerFullScreenTransition { [unowned self] in
+    model.setWindowFullScreen($0, detached: false)
+  }
+  func customWindowsToEnterFullScreen(for window: NSWindow) -> [NSWindow]? {
+    fullScreen.windowsToEnter(window, playing: model.showsPlayerInMainWindow)
+  }
+  func customWindowsToExitFullScreen(for window: NSWindow) -> [NSWindow]? {
+    fullScreen.windowsToExit(window, playing: model.showsPlayerInMainWindow)
+  }
   func window(_ window: NSWindow, startCustomAnimationToEnterFullScreenWithDuration duration: TimeInterval) {
-    fullScreen.startEntering(window, duration: duration)
+    fullScreen.enter(window)
   }
-  func customWindowsToExitFullScreen(for window: NSWindow) -> [NSWindow]? { fullScreen.customWindowsToExit(window) }
   func window(_ window: NSWindow, startCustomAnimationToExitFullScreenWithDuration duration: TimeInterval) {
-    fullScreen.startExiting(window, duration: duration)
+    // The live window stays at playback size until windowDidExitFullScreen restores it.
   }
-  func window(_ window: NSWindow, willUseFullScreenContentSize proposedSize: NSSize) -> NSSize {
-    fullScreen.fullScreenContentSize(proposed: proposedSize)
+  func windowDidExitFullScreen(_ notification: Notification) {
+    fullScreen.didExit(window, fittingPlayer: model.showsPlayerInMainWindow)
   }
-  func windowDidEnterFullScreen(_ notification: Notification) { fullScreen.didEnter() }
-  func windowDidExitFullScreen(_ notification: Notification) { fullScreen.didExit() }
-  func windowDidFailToEnterFullScreen(_ window: NSWindow) { fullScreen.didFailToEnter() }
-  func windowDidFailToExitFullScreen(_ window: NSWindow) { fullScreen.didFailToExit() }
+  func windowDidFailToEnterFullScreen(_ window: NSWindow) { fullScreen.didFailToEnter(window) }
+  func windowDidFailToExitFullScreen(_ window: NSWindow) { fullScreen.willEnter() }
   func applicationWillTerminate(_ notification: Notification) { model.shutdown() }
   func windowWillClose(_ notification: Notification) {
     // The settings window belongs to this one; closing the main window quits.

@@ -18,7 +18,7 @@ import time
 
 from net_fault_server import FaultOrigins, SCENARIOS
 from diagnostic_privacy import scrub_file
-from diagnostic_audio import phased_audio, cpu_summary, media_isolation_summary
+from diagnostic_audio import number, phased_audio, cpu_summary, media_isolation_summary
 from diagnostic_terminal import terminal_outcome
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -37,17 +37,58 @@ def fields(line):
     return dict(re.findall(r'([a-z_]+)=([^\s]+)', line))
 
 
-def run(binary, media, output, scenario, backup, seconds, bitrate, fault_start=5, fault_end=25, sample_at=None, expect_error=False, refresh=None, error_budget=30, direct=False, third_candidate=False, audio_driver="default", audio_buffer=None, pause_wait=None, hide_seconds=0, hidden_reload_at=None, node_policy='auto'):
+def split_track_progress(samples, recovery_after):
+    """An audio request or a moving UI alone cannot prove both tracks recovered."""
+    consecutive = 0
+    for previous, sample in zip(samples, samples[1:]):
+        start, end = number(previous, 'audio_pts_s'), number(sample, 'audio_pts_s')
+        elapsed = number(sample, 'elapsed_s')
+        if (elapsed is not None and elapsed >= recovery_after
+                and start is not None and end is not None and end > start
+                and sample.get('actual_ao') in ('coreaudio', 'avfoundation', 'other')
+                and number(sample, 'audio_present') == 1
+                and sample.get('buffering') == '0' and sample.get('error') == 'none'
+                and sample.get('terminal') == '0' and sample.get('advancing') == '1'
+                and sample.get('raw_render_advancing') == sample.get('raw_engine_advancing') == '1'):
+            consecutive += 1
+            if consecutive == 3:
+                return True
+        else:
+            consecutive = 0
+    return False
+
+
+def run(binary, media, output, scenario, backup, seconds, bitrate, fault_start=5, fault_end=25, sample_at=None, expect_error=False, refresh=None, error_budget=30, direct=False, third_candidate=False, audio_driver="default", audio_buffer=None, pause_wait=None, hide_seconds=0, hidden_reload_at=None, node_policy='auto', audio_media=None, fault_track='video'):
+    audio_fault = fault_track == 'audio'
+    if fault_track not in ('video', 'audio') or (audio_fault and (
+            not audio_media or backup or third_candidate or refresh not in (None, 'same', 'cancel'))):
+        raise ValueError('audio faults require separate audio and a single video source')
     label = scenario + ('-backup' if backup else '-single') + ('-refresh-' + refresh if refresh else '') + ('-direct' if direct else '') + ('-third' if third_candidate else '')
     if hide_seconds:
         label += '-hidden' + str(hide_seconds) + ('-reload' if hidden_reload_at is not None else '')
     if node_policy != 'auto':
         label += '-' + node_policy
-    origin = FaultOrigins(media, scenario, backup or refresh in ('healthy', 'same-with-backup'), bitrate, fault_start, fault_end)
-    middle = FaultOrigins(media, scenario, False, bitrate, fault_start, fault_end) if third_candidate else None
+    origin = FaultOrigins(media, 'healthy' if audio_fault else scenario,
+                          backup or refresh in ('healthy', 'same-with-backup'), bitrate, fault_start, fault_end)
+    middle = audio_origin = None
+    try:
+        if third_candidate:
+            middle = FaultOrigins(media, scenario, False, bitrate, fault_start, fault_end)
+        if audio_media:
+            audio_origin = (FaultOrigins(audio_media, scenario, False, bitrate, fault_start, fault_end)
+                            if audio_fault else FaultOrigins(audio_media, 'healthy', False))
+            label += '-split-audio-fault' if audio_fault else '-split'
+    except BaseException:
+        origin.close()
+        if middle:
+            middle.close()
+        raise
+    servers = [server for server in (origin, middle, audio_origin) if server is not None]
     args = [str(binary), '--perf-fixture', '--skip-auth', '--perf-network', origin.primary_url,
             '--perf-network-seconds', str(seconds)]
     args += ['--perf-audio-driver', audio_driver]
+    if audio_origin:
+        args += ['--perf-network-audio', audio_origin.primary_url]
     if node_policy != 'auto':
         args += ['--perf-network-node-policy', node_policy]
     if hide_seconds:
@@ -97,7 +138,7 @@ def run(binary, media, output, scenario, backup, seconds, bitrate, fault_start=5
                     if re.search(r'(?:https?://|/Users/|/private/|Cookie|Token)', checked, re.I):
                         line = 'PERF FAIL reason=unsafe_output_omitted'
                     if line.startswith('PERF network SAMPLE'):
-                        origins = [origin.snapshot()] + ([middle.snapshot()] if middle else [])
+                        origins = [server.snapshot() for server in servers]
                         active = sum(item.get('active_requests', 0) for item in origins)
                         requests = sum(item.get('primary_requests', 0) + item.get('backup_requests', 0) for item in origins)
                         byte_count = sum(item.get('primary_bytes', 0) + item.get('backup_bytes', 0) for item in origins)
@@ -148,16 +189,19 @@ def run(binary, media, output, scenario, backup, seconds, bitrate, fault_start=5
         summary = next((fields(line) for line in lines if line.startswith('PERF network END')), {})
         metrics = [fields(line) for line in lines if line.startswith('PERF memory')]
         settle_deadline = time.monotonic() + 5
-        while origin.snapshot().get('active_requests', 0) and time.monotonic() < settle_deadline:
+        while any(server.snapshot().get('active_requests', 0) for server in servers) and time.monotonic() < settle_deadline:
             time.sleep(.1)
         counters = origin.snapshot()
-        # Match the origin fault window to the App timeline using first HTTP request.
-        app_start_offset = origin.started - start if origin.started is not None else None
-        recovery_after = origin.fault_end + (origin.started - timing.get('app_start', start) if origin.started else 0)
+        # Each track starts its own clock on its first request.
+        faulty = audio_origin if audio_fault else origin
+        fault_counters = faulty.snapshot() if audio_fault else counters
+        app_start_offset = faulty.started - start if faulty.started is not None else None
+        fault_offset = faulty.started - timing.get('app_start', start) if faulty.started is not None else 0
+        recovery_after = fault_end + fault_offset
         fresh_path = refresh in ('healthy', 'same-with-backup') or (direct and backup)
         fresh_start = counters.get('backup_first_byte_s')
         if fresh_path and fresh_start is not None:
-            recovery_after = fresh_start + (origin.started - timing.get('app_start', start) if origin.started else 0)
+            recovery_after = fresh_start + fault_offset
         recovery_after = max(recovery_after, hide_seconds)
         recovering = [sample for sample in samples
                       if float(sample['elapsed_s']) >= recovery_after and sample['advancing'] == '1'
@@ -166,7 +210,7 @@ def run(binary, media, output, scenario, backup, seconds, bitrate, fault_start=5
                           if float(recovering[i]['elapsed_s']) - float(recovering[i - 2]['elapsed_s']) < 3), None)
         complete = process.returncode == 0 and 'PERF complete' in lines and not any(
             line.startswith('PERF FAIL') for line in lines)
-        injection_seen = scenario == 'healthy' or any(counters.get(key, 0) > 0
+        injection_seen = scenario == 'healthy' or any(fault_counters.get(key, 0) > 0
             for key in ('fault_responses', 'fault_chunks', 'stall_waits', 'disconnects', 'latency_delays'))
         final = samples[-5:]
         progressing_end = sum(sample['advancing'] == '1' for sample in final) >= 3
@@ -175,7 +219,7 @@ def run(binary, media, output, scenario, backup, seconds, bitrate, fault_start=5
             and final[-1]['error'] == 'none' and final[-1]['buffering'] == '0'
             and float(summary.get('first_frame_s', '-1')) >= 0
             and (not fresh_path or counters.get('backup_bytes', 0) > 0))
-        fault_start_from_app = fault_start + (origin.started - timing.get('app_start', start) if origin.started else 0)
+        fault_start_from_app = fault_start + fault_offset
         error_from_fault = first_error - fault_start_from_app if first_error is not None else None
         terminal = terminal_outcome(samples, fault_start_from_app, error_budget)
         bounded_error = terminal['bounded_error']
@@ -184,11 +228,17 @@ def run(binary, media, output, scenario, backup, seconds, bitrate, fault_start=5
         refresh_ok = (refresh is None or refresh_count == 1) and (refresh != 'cancel' or reload_count == 0)
         middle_counters = middle.snapshot() if middle else None
         candidates_ok = middle is None or middle_counters.get('primary_requests', 0) > 0
+        audio_counters = audio_origin.snapshot() if audio_origin else None
+        split_ok = audio_origin is None or (
+            audio_counters.get('primary_requests', 0) > 0
+            and (audio_counters.get('primary_bytes', 0) > 0 or (audio_fault and expect_error and injection_seen))
+            and not audio_counters.get('active_requests') and not audio_counters.get('credential_header_requests'))
+        split_progress = None if audio_origin is None or expect_error else split_track_progress(samples[-6:], recovery_after)
         node_restricted = node_policy == 'manual' or (direct and node_policy == 'no-switch')
         node_policy_ok = (not node_restricted or (counters.get('backup_requests', 0) == 0
             and (middle_counters is None or middle_counters.get('primary_requests', 0) == 0)))
         app_offset = timing.get('app_start', start) - start if 'app_start' in timing else None
-        fault_end_from_app = fault_end + (origin.started - timing.get('app_start', start) if origin.started else 0)
+        fault_end_from_app = fault_end + fault_offset
         audio = phased_audio(samples, fault_start_from_app, fault_end_from_app)
         audio_ok = audio['valid_for_audio_cpu_comparison']
         media_isolation = media_isolation_summary(lines)
@@ -200,10 +250,13 @@ def run(binary, media, output, scenario, backup, seconds, bitrate, fault_start=5
             and max(int(sample['frames']) for sample in restored) > int(hidden[-1]['frames'])
             and float(summary.get('first_frame_s', '-1')) >= hide_seconds
             and (hidden_reload_at is None or max(int(sample['session']) for sample in hidden) == 2)))
-        recovery_gate = complete and injection_seen and refresh_ok and candidates_ok and presentation_ok and node_policy_ok and (bounded_error if expect_error else recovered_ok)
+        recovery_gate = (complete and injection_seen and refresh_ok and candidates_ok and split_ok
+                         and split_progress is not False and presentation_ok and node_policy_ok
+                         and (bounded_error if expect_error else recovered_ok))
         result = {
             'scenario': scenario, 'origins': 'backup' if backup else 'single', 'route': 'direct' if direct else 'relay',
             'middle_origin': middle_counters,
+            'fault_track': fault_track, 'audio_origin': audio_counters, 'split_origin_pass': split_ok, 'split_progress_pass': split_progress,
             'exit_code': process.returncode, 'timed_out': timed_out, 'diagnostic_complete': complete,
             'duration_s': seconds, 'fault_start_s': origin.fault_start, 'fault_end_s': origin.fault_end,
             'profiling_sample_at_s': sample_at, 'profiling_status': sample_status,
@@ -243,15 +296,17 @@ def run(binary, media, output, scenario, backup, seconds, bitrate, fault_start=5
         if process and process.poll() is None:
             process.kill()
             process.wait()
-        origin.close()
-        if middle:
-            middle.close()
+        for server in servers:
+            server.close()
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--app', type=Path, required=True)
     parser.add_argument('--media', type=Path, required=True)
+    parser.add_argument('--audio-media', type=Path, help='Optional separate audio file on a second loopback origin')
+    parser.add_argument('--fault-track', choices=('video', 'audio'), default='video',
+                        help='apply the scenario to only this track; audio requires --audio-media --origins single')
     parser.add_argument('--output', type=Path, default=ROOT / '.build/network-stability')
     parser.add_argument('--scenarios', nargs='+', choices=SCENARIOS, default=list(SCENARIOS))
     parser.add_argument('--origins', choices=['single', 'backup', 'both'], default='both')
@@ -276,6 +331,9 @@ def main():
     parser.add_argument('--expect-error', action='store_true',
                         help='persistent fault: require a terminal Player error within 30s of fault start instead of recovery')
     args = parser.parse_args()
+    if args.fault_track == 'audio' and (not args.audio_media or args.origins != 'single'
+                                        or args.refresh not in (None, 'same', 'cancel')):
+        parser.error('audio faults require --audio-media --origins single, with no video backup or replacement')
     if args.audio_buffer is not None and not .1 <= args.audio_buffer <= 2:
         parser.error('--audio-buffer must be between 0.1 and 2')
     if args.cache_pause_wait is not None and not .1 <= args.cache_pause_wait <= 5:
@@ -299,14 +357,14 @@ def main():
     if args.sample_at is not None and not 0 <= args.sample_at <= args.seconds - 5:
         parser.error('--sample-at must leave at least 5 seconds before the run ends')
     binary = args.app / 'Contents/MacOS/Manping' if args.app.is_dir() else args.app
-    if not binary.is_file() or not args.media.is_file():
-        parser.error('App executable and media must exist')
+    if not binary.is_file() or not args.media.is_file() or (args.audio_media and not args.audio_media.is_file()):
+        parser.error('App executable and all requested media must exist')
     output = build_path(args.output)
     output.mkdir(parents=True, exist_ok=True)
     reports = []
     for scenario in args.scenarios:
         for backup in ([False, True] if args.origins == 'both' else [args.origins == 'backup']):
-            reports.append(run(binary, args.media, output, scenario, backup, args.seconds, args.bitrate, args.fault_start, args.fault_end, args.sample_at, args.expect_error, args.refresh, args.error_budget, args.direct, args.third_candidate, args.audio_driver, args.audio_buffer, args.cache_pause_wait, args.hide_seconds, args.hidden_reload_at, args.node_policy))
+            reports.append(run(binary, args.media, output, scenario, backup, args.seconds, args.bitrate, args.fault_start, args.fault_end, args.sample_at, args.expect_error, args.refresh, args.error_budget, args.direct, args.third_candidate, args.audio_driver, args.audio_buffer, args.cache_pause_wait, args.hide_seconds, args.hidden_reload_at, args.node_policy, args.audio_media, args.fault_track))
     report = {'method': 'quiet fixture Player via CDNController and MediaRelay; transient origin fault '
               'during configured window after first HTTP request; globally paced 16KiB chunks; '
               'recovery requires three progressing samples after fault end; no synthetic retry or seek',
@@ -315,6 +373,9 @@ def main():
               'engine/render progress, reopened connections or cumulative origin requests/bytes afterwards' if args.expect_error else 'clean completion, injected fault observed, rendered first frame, three '
               'consecutive progressing samples after fault end, >=3 progressing samples in last 5, '
               'and final sample without error or buffering; backup use reported separately'),
+              'split_track_criteria': ('separate audio origin requested and drained; recovery requires audio bytes and '
+                                       'three consecutive advancing audio PTS, engine and render samples in the '
+                                       'final five after the recovery reference') if args.audio_media else None,
               'coverage_limits': 'HTTP loopback origins only; no HTTPS CONNECT, proxy, live, DNS or '
               'production adaptive quality; 2s readahead/4MiB cache diagnostic budget; '
               'ps CPU includes warmup and teardown; EOF near test end may require longer media',

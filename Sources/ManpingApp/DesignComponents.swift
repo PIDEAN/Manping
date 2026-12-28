@@ -70,8 +70,12 @@ struct PageToolbarTitle: View {
       if let leading = item?.leading { leading.fixedSize() }
       HStack(alignment: .firstTextBaseline, spacing: 8) {
         Text(item?.title ?? fallback).font(Theme.Font.title).lineLimit(1)
+          .layoutPriority(1).help(item?.title ?? fallback)
         if let subtitle = item?.subtitle, !subtitle.isEmpty {
-          Text(subtitle).font(Theme.Font.caption).foregroundStyle(Theme.tertiaryText(scheme)).lineLimit(1)
+          ViewThatFits(in: .horizontal) {
+            Text(subtitle).font(Theme.Font.caption).foregroundStyle(Theme.tertiaryText(scheme)).lineLimit(1)
+            Color.clear.frame(width: 0, height: 0)
+          }
         }
       }
     }
@@ -138,27 +142,74 @@ struct InlineErrorText: View {
   }
 }
 
+/// Transient layout state; only the completed drag is persisted by the handle.
+struct SidebarResizeState {
+  private var start: Double?
+  private(set) var temporaryWidth: Double?
+
+  func displayedWidth(storedWidth: Double, range: ClosedRange<Double>) -> Double {
+    Self.clamp(temporaryWidth ?? storedWidth, range: range)
+  }
+
+  mutating func update(storedWidth: Double, translation: Double, range: ClosedRange<Double>) {
+    if start == nil { start = storedWidth }
+    temporaryWidth = Self.clamp((start ?? storedWidth) + translation, range: range)
+  }
+
+  mutating func finish() -> Double? {
+    let width = temporaryWidth
+    cancel()
+    return width
+  }
+
+  mutating func cancel() {
+    start = nil
+    temporaryWidth = nil
+  }
+
+  static func adjustedWidth(_ storedWidth: Double, increment: Bool, range: ClosedRange<Double>) -> Double {
+    clamp(storedWidth + (increment ? 20 : -20), range: range)
+  }
+
+  private static func clamp(_ width: Double, range: ClosedRange<Double>) -> Double {
+    min(range.upperBound, max(range.lowerBound, width))
+  }
+}
+
 /// Drag handle between a resizable sidebar and the content: a hairline with a wider hit area.
 struct SidebarResizeHandle: View {
   @Binding var width: Double
+  @Binding var resize: SidebarResizeState
   let range: ClosedRange<Double>
-  @State private var start: Double?
+  @GestureState private var dragging = false
   @State private var hovering = false
-  @Environment(\.colorScheme) private var scheme
   var body: some View {
     Hairline(axis: .vertical)
-      .overlay { if hovering || start != nil { Rectangle().fill(Theme.accent.opacity(0.6)).frame(width: 2) } }
+      .overlay { if hovering || resize.temporaryWidth != nil { Rectangle().fill(Theme.accent.opacity(0.6)).frame(width: 2) } }
       .frame(width: 7).contentShape(Rectangle())
-      .onHover { value in withAnimation(Theme.hoverAnimation) { hovering = value }; if value { NSCursor.resizeLeftRight.push() } else { NSCursor.pop() } }
+      .onHover { value in
+        guard value != hovering else { return }
+        withAnimation(Theme.hoverAnimation) { hovering = value }
+        if value { NSCursor.resizeLeftRight.push() } else { NSCursor.pop() }
+      }
       .gesture(DragGesture(minimumDistance: 0)
+        .updating($dragging) { _, active, _ in active = true }
         .onChanged { value in
-          if start == nil { start = width }
-          width = min(range.upperBound, max(range.lowerBound, (start ?? width) + value.translation.width))
+          resize.update(storedWidth: width, translation: value.translation.width, range: range)
         }
-        .onEnded { _ in start = nil })
+        .onEnded { _ in
+          if let completed = resize.finish() { width = completed }
+        })
+      // GestureState resets on cancellation as well as completion, unlike onEnded.
+      .onChange(of: dragging) { _, active in if !active { resize.cancel() } }
+      .onDisappear {
+        if hovering { NSCursor.pop(); hovering = false }
+        resize.cancel()
+      }
       .accessibilityLabel("侧栏宽度")
       .accessibilityAdjustableAction { direction in
-        width = min(range.upperBound, max(range.lowerBound, width + (direction == .increment ? 20 : -20)))
+        resize.cancel()
+        width = SidebarResizeState.adjustedWidth(width, increment: direction == .increment, range: range)
       }
   }
 }
@@ -295,20 +346,25 @@ struct FlowChips<ID: Hashable>: View {
 /// Minimal left-to-right wrapping layout.
 struct FlowLayout: Layout {
   var spacing: CGFloat = 8
+  private func measure(_ view: LayoutSubview, width: CGFloat) -> CGSize {
+    let ideal = view.sizeThatFits(.unspecified)
+    guard ideal.width > width else { return ideal }
+    return view.sizeThatFits(ProposedViewSize(width: width, height: nil))
+  }
   func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
     let width = proposal.width ?? .infinity
     var x: CGFloat = 0, y: CGFloat = 0, row: CGFloat = 0, widest: CGFloat = 0
     for view in subviews {
-      let size = view.sizeThatFits(.unspecified)
+      let size = measure(view, width: width)
       if x > 0 && x + size.width > width { x = 0; y += row + spacing; row = 0 }
       x += size.width + spacing; row = max(row, size.height); widest = max(widest, x - spacing)
     }
-    return CGSize(width: proposal.width ?? widest, height: y + row)
+    return CGSize(width: width.isFinite ? width : widest, height: y + row)
   }
   func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
     var x = bounds.minX, y = bounds.minY, row: CGFloat = 0
     for view in subviews {
-      let size = view.sizeThatFits(.unspecified)
+      let size = measure(view, width: bounds.width)
       if x > bounds.minX && x + size.width > bounds.maxX { x = bounds.minX; y += row + spacing; row = 0 }
       view.place(at: CGPoint(x: x, y: y), proposal: ProposedViewSize(size))
       x += size.width + spacing; row = max(row, size.height)
@@ -401,7 +457,7 @@ struct MediaRow: View {
   @Environment(\.colorScheme) private var scheme
   var body: some View {
     HStack(alignment: .top, spacing: 10) {
-      CachedImage(url: cover).frame(width: thumbWidth, height: thumbWidth * 9 / 16)
+      Thumbnail(url: cover, width: thumbWidth, height: thumbWidth * 9 / 16)
         .clipShape(RoundedRectangle(cornerRadius: Theme.Radius.sm, style: .continuous))
         .overlay(alignment: .bottomTrailing) { if let duration { MediaBadge(text: duration).padding(4) } }
       VStack(alignment: .leading, spacing: 4) {

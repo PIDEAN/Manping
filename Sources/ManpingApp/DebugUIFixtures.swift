@@ -285,16 +285,17 @@ struct DebugFixtureImage: View {
 private actor SpaceLibraryCheckGate {
   private var entered = false
   private var continuation: CheckedContinuation<Void, Never>?
-  private var observers: [CheckedContinuation<Void, Never>] = []
   func pause() async {
     entered = true
-    observers.forEach { $0.resume() }; observers = []
     // Finish late even if the caller was cancelled, like an uncancellable response.
     await withCheckedContinuation { continuation = $0 }
   }
-  func waitUntilEntered() async {
-    if entered { return }
-    await withCheckedContinuation { observers.append($0) }
+  func waitUntilEntered() async throws {
+    let deadline = ContinuousClock.now.advanced(by: .seconds(4))
+    while !entered {
+      guard ContinuousClock.now < deadline else { throw URLError(.timedOut) }
+      try await Task.sleep(for: .milliseconds(5))
+    }
   }
   func release() { continuation?.resume(); continuation = nil }
 }
@@ -314,6 +315,7 @@ private actor SpaceLibraryCheckTransport: AuthTransport {
   let gate = SpaceLibraryCheckGate()
   private let fixture = DebugUITransport()
   private var hold: Hold?
+  private(set) var collectionRejections = 0
   private var failCollectionTail = false
   private(set) var wbiSecondRequests = 0
   private(set) var appRequests = 0
@@ -329,10 +331,15 @@ private actor SpaceLibraryCheckTransport: AuthTransport {
       if let hold, hold == .collectWBI || fields["pn"] == "2" {
         self.hold = nil
         await gate.pause()
-        if hold == .collectWBI {
-          return AuthHTTPResponse(body: Data(#"{"code":-352,"data":{}}"#.utf8),
-            response: HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!)
-        }
+        if hold == .collectWBI { collectionRejections = 1 }
+      } else if collectionRejections > 0 {
+        // The service refreshes its keys and retries once. Model a persistent failure so
+        // this diagnostic actually reaches the provider change it is meant to exercise.
+        collectionRejections += 1
+      }
+      if collectionRejections > 0 {
+        return AuthHTTPResponse(body: Data(#"{"code":-352,"data":{}}"#.utf8),
+          response: HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!)
       }
     }
     if url.path == "/x/v2/space/archive/cursor" { appRequests += 1 }
@@ -400,7 +407,7 @@ private actor SpaceSearchCheckRPCTransport: BiliRPCTransport {
     await library.load(.space(SpaceArchiveQuery(mid: 10001)))
     await transport.arm(.secondWBI)
     let paging = Task { await library.loadNext() }
-    await transport.gate.waitUntilEntered()
+    try await transport.gate.waitUntilEntered()
     try require(library.isLoading, "delayed WBI page must own the list")
     var handoffs = 0
     library.playAll { _ in handoffs += 1 }
@@ -421,12 +428,14 @@ private actor SpaceSearchCheckRPCTransport: BiliRPCTransport {
     var handedOff: [Video] = []
     library.playAll { handedOff = $0.videos }
     let task = library.playbackTaskForChecks
-    await transport.gate.waitUntilEntered()
+    try await transport.gate.waitUntilEntered()
     await library.loadNext()
     let wbiPages = await transport.wbiSecondRequests
     try require(library.playAllProgress && !library.isLoading && wbiPages == 0,
       "loadNext must not enqueue WBI paging while playAll owns the list")
     await transport.gate.release(); await task?.value
+    let rejected = await transport.collectionRejections, appRequests = await transport.appRequests
+    try require(rejected == 2 && appRequests == 2, "one retry should precede two app pages")
     try require(library.spacePage?.provider == .appCursor && handedOff.count == 40,
       "collection must hand off the restarted app list")
     try require(library.entries.allSatisfy { $0.title.hasPrefix("本地投稿") },
@@ -446,7 +455,7 @@ private actor SpaceSearchCheckRPCTransport: BiliRPCTransport {
     var handoffs = 0
     library.playAll { _ in handoffs += 1 }
     let oldTask = library.playbackTaskForChecks
-    await reader.gate.waitUntilEntered()
+    try await reader.gate.waitUntilEntered()
     await library.load(.space(SpaceArchiveQuery(mid: 10002, order: .click)))
     await reader.gate.release(); await oldTask?.value
     library.playLoaded { _ in handoffs += 1 }
@@ -474,7 +483,7 @@ private actor SpaceSearchCheckRPCTransport: BiliRPCTransport {
       confirmed = (try? handoff.confirm(current: identity)) != nil
     }
     let originalTask = library.playbackTaskForChecks
-    await gate.waitUntilEntered()
+    try await gate.waitUntilEntered()
     library.playLoaded { _ in calls += 1 }
     await library.loadNext()
     try require(calls == 1 && library.playAllProgress && !library.isLoading,

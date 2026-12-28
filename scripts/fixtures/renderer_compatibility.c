@@ -78,8 +78,11 @@ int main(int argc, char **argv) {
     unsetenv("MANPING_CAPTURE_PATH");
     char error[2048] = {0};
     fixture f = {.width=atoi(argv[4]), .height=atoi(argv[5]), .capture=argv[3]};
-    f.mpv = bili_mpv_create(argv[1], error, sizeof(error));
+    f.mpv = bili_mpv_create(argv[1], 1, error, sizeof(error));
     if (!f.mpv) { fprintf(stderr, "%s\n", error); return 1; }
+    int isolation_mask = bili_mpv_isolation_mask(f.mpv);
+    fprintf(stderr, "isolation_mask=%d\n", isolation_mask);
+    if (isolation_mask != 7) { bili_mpv_destroy(f.mpv); return 1; }
     bili_mpv_log_level(f.mpv, "trace");
     const char *options[][2] = {{"hwdec","no"},{"mute","yes"},
         {"target-prim","bt.709"},{"target-trc","srgb"},{"target-peak","203"},
@@ -108,11 +111,13 @@ int main(int argc, char **argv) {
     if (!atomic_load(&f.failure) && bili_mpv_load(f.mpv,argv[2],NULL,0,0)<0)
         atomic_store(&f.failure,4);
     struct timespec start, now; clock_gettime(CLOCK_MONOTONIC,&start);
+    const double seconds = atoi(argv[6]);
+    double elapsed;
     do {
         char event[8192];
         while (bili_mpv_event(f.mpv,event,sizeof(event))) fputs(event,stdout);
         usleep(10000); clock_gettime(CLOCK_MONOTONIC,&now);
-        double elapsed = now.tv_sec-start.tv_sec + (now.tv_nsec-start.tv_nsec)/1e9;
+        elapsed = now.tv_sec-start.tv_sec + (now.tv_nsec-start.tv_nsec)/1e9;
         if (pause_at >= 0 && elapsed >= pause_at) {
             if (bili_mpv_set(f.mpv, "pause", "yes") < 0) atomic_store(&f.failure, 6);
             puts("PAUSE_UPDATE yes"); pause_at = -1;
@@ -128,12 +133,12 @@ int main(int argc, char **argv) {
                 atomic_store(&f.failure, 6);
             printf("PEAK_UPDATE %d %s\n", ++peak_updates, peak);
         }
-        if (peak_step && now.tv_sec-start.tv_sec >= 1) {
+        if (peak_step && elapsed >= 1) {
             if (bili_mpv_set(f.mpv, "target-peak", peak_step) < 0)
                 atomic_store(&f.failure, 6);
             peak_step = NULL;
         }
-    } while (!atomic_load(&f.failure) && now.tv_sec-start.tv_sec < atoi(argv[6]));
+    } while (!atomic_load(&f.failure) && elapsed < seconds);
     const char *properties[]={"video-params","video-out-params","osd-dimensions",
         "hwdec-current","pause","time-pos","target-contrast","target-peak","target-trc","target-prim"};
     for (size_t i=0;i<sizeof(properties)/sizeof(properties[0]);i++) {

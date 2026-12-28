@@ -87,7 +87,6 @@ struct ProxyHealthFetcher: CDNRangeFetching {
   @Published private(set) var cachePlan: SmartCachePolicy.Plan?
 
   let store: CDNStore
-  private let fetcher = CDNURLSessionFetcher()
   private let relay: MediaRelay
   private let prober: CDNProber
   private var relayReady = false
@@ -99,6 +98,10 @@ struct ProxyHealthFetcher: CDNRangeFetching {
   private var recoveryTask: Task<Void, Never>?
   private var retryBudget = RelayRetryBudget()
   private var progress = PlaybackProgress(position: 0, presentedFrames: 0, presentationExpected: false)
+  private var readRecovery = RelayReadRecovery()
+  private(set) var relayDeliveredBytes = 0
+  private(set) var relayPreservedRefreshes = 0
+  var relayReadReloads: Int { readRecovery.reloaded ? 1 : 0 }
   private var directCandidates = PlaybackURLCandidates()
   private var directAttemptWaitingAt = 0.0
   private(set) var automaticReloads = 0
@@ -107,6 +110,13 @@ struct ProxyHealthFetcher: CDNRangeFetching {
   private(set) var recoveryAttempts = 0
   private(set) var expiredStatus = 0
   private var automaticAlternativesAllowed: Bool { settings.stallRecovery && manualHost == nil }
+  var allowsRelayReadRecovery: Bool {
+    canObserveRelay && recoveryTask == nil
+  }
+  private var canObserveRelay: Bool {
+    session?.relayed == true && settings.multiSource && automaticAlternativesAllowed
+      && !recovery.terminal && !retryBudget.exhausted
+  }
   private var samples: [PlaybackHealthSample] = []
   private var stalledSince: Date?
   private var lastSeekAt = Date.distantPast
@@ -135,25 +145,28 @@ struct ProxyHealthFetcher: CDNRangeFetching {
   private var generation = 0
   private var pendingGeneration = -1
   private var pendingRecoveryPreserved = false
-  private let pathMonitor = NWPathMonitor()
+  private let pathMonitor: NWPathMonitor?
   private static let poolSize = 4
 
-  init(defaults: any PreferencesStore = PerformanceEnvironment.defaults) {
+  init(defaults: any PreferencesStore = PerformanceEnvironment.defaults,
+    fetcher: any CDNRangeFetching = CDNURLSessionFetcher(), pathMonitor: NWPathMonitor? = NWPathMonitor()) {
     store = CDNStore(defaults: defaults)
     settings = Settings(MacSettings.load(from: defaults))
     relay = MediaRelay(fetcher: fetcher)
     prober = CDNProber(fetcher: fetcher)
-    pathMonitor.pathUpdateHandler = { [weak self] path in
+    self.pathMonitor = pathMonitor
+    pathMonitor?.pathUpdateHandler = { [weak self] path in
       let key = path.availableInterfaces.map { "\($0.type)" }.joined(separator: "+") + (path.isExpensive ? "/metered" : "")
       Task { @MainActor [weak self] in self?.networkChanged(key, satisfied: path.status == .satisfied) }
     }
-    pathMonitor.start(queue: DispatchQueue(label: "io.github.pidean.manping.cdn.path"))
+    pathMonitor?.start(queue: DispatchQueue(label: "io.github.pidean.manping.cdn.path"))
   }
 
   /// Re-applies the smart cache after Player received the user's runtime cache options.
   func apply(_ macSettings: MacSettings) {
     let next = Settings(macSettings)
     let multiChanged = next.multiSource != settings.multiSource
+    if next != settings { cancelRelayObservation() }
     settings = next
     if !automaticAlternativesAllowed {
       backgroundProbe?.cancel(); backgroundProbe = nil
@@ -176,12 +189,19 @@ struct ProxyHealthFetcher: CDNRangeFetching {
   /// stops `reportFailureTo` (or the attached player) with a fixed error; callers must not load.
   func prepare(video: MediaStream, audio: MediaStream?, avoidP2P: Bool, allowProbe: Bool = true,
     preserveRecovery: Bool = false, reportFailureTo: PlayerModel? = nil) async -> Prepared? {
+    guard !Task.isCancelled else { return nil }
     generation += 1
+    readRecovery.invalidate()
     recoveryTask?.cancel(); recoveryTask = nil
     monitor?.invalidate(); monitor = nil
     pendingRecoveryPreserved = preserveRecovery && session != nil && !recovery.terminal
     if !pendingRecoveryPreserved { recovery.cancel(); retryBudget = RelayRetryBudget() }
-    let current = generation
+    let current = generation, epoch = networkEpoch
+    defer {
+      if Task.isCancelled, generation == current, networkEpoch == epoch {
+        backgroundProbe?.cancel(); backgroundProbe = nil
+      }
+    }
     backgroundProbe?.cancel(); backgroundProbe = nil
     proxyProbe?.cancel(); proxyProbe = nil
     proxyActive = mediaRoute == .concurrent && proxyUsable
@@ -190,6 +210,8 @@ struct ProxyHealthFetcher: CDNRangeFetching {
     let issuedVideo = Self.issued(video, avoidP2P: avoidP2P)
     let issuedAudio = audio.map { Self.issued($0, avoidP2P: avoidP2P) } ?? []
     let sample = issuedVideo.first(where: CDNCatalog.isSwappable)
+    let (combined, overflow) = video.bandwidth.addingReportingOverflow(audio?.bandwidth ?? 0)
+    let bitsPerSecond = overflow ? 0 : max(0, combined)
     let observed = sample?.host.flatMap(CDNHost.init)
     let issuedHosts = (issuedVideo + issuedAudio).compactMap { $0.host.flatMap(CDNHost.init) }
     candidates = CDNCatalog.candidates(current: observed, playurl: issuedHosts, custom: store.custom,
@@ -197,15 +219,18 @@ struct ProxyHealthFetcher: CDNRangeFetching {
     relay.setDisabled(Set(store.disabled.map(\.name)))
 
     if allowProbe, settings.auto || manualHost != nil, sample != nil || issuedVideo.count > 1 {
-      // The relay recovers from a dead node by itself, so it waits less; the fastest nodes
-      // answer first, so even a partial quick round names the right pool.
+      let canHedge = sample != nil && bitsPerSecond > 0 && video.bandwidth > 0
+        && (audio.map { $0.bandwidth > 0 && issuedAudio.contains(where: CDNCatalog.isSwappable) } ?? true)
       await ensureResults(sample: sample, issued: issuedVideo, budgetSeconds: settings.multiSource ? 1.5 : 3.5,
-        generation: current)
+        startupBitrate: canHedge ? bitsPerSecond : nil)
     } else if results.isEmpty, let cached = store.results(network: networkKey) {
       results = cached.results; resultsAt = cached.at
     }
-    // A newer prepare started while this one waited: touch nothing.
-    guard current == generation else { return nil }
+    // A path change discards the measurements, not the media request. No new prepare is
+    // scheduled in that case: continue with the issued URLs rather than leaving a blank player.
+    guard !Task.isCancelled, current == generation else { return nil }
+    let useRelay = settings.multiSource ? await startRelay() : false
+    guard !Task.isCancelled, current == generation else { return nil }
     relay.setManualHost(manualHost)
     let relayVideo = manualHost == nil ? issuedVideo
       : PlaybackNodePolicy.restrictedURLs(issuedVideo, current: nil, manualHost: manualHost)
@@ -215,12 +240,11 @@ struct ProxyHealthFetcher: CDNRangeFetching {
       rejectManualNode(reportFailureTo)
       return nil
     }
-    let pool = currentPool(bitsPerSecond: video.bandwidth + (audio?.bandwidth ?? 0))
+    let pool = currentPool(bitsPerSecond: bitsPerSecond)
     poolHosts = pool.map(\.name)
     activeHost = manualHost ?? bestKey() ?? issuedVideo.first?.host
 
-    if settings.multiSource, await startRelay() {
-      guard current == generation else { return nil }
+    if useRelay {
       relay.setHosts(pool, seedMbps: Dictionary(results.filter(\.ok).map { ($0.host, $0.mbps) }, uniquingKeysWith: max))
       if proxyActive {
         provisionalProxied = Array(pool.prefix(2))
@@ -235,7 +259,7 @@ struct ProxyHealthFetcher: CDNRangeFetching {
       if let videoURL = relay.register(issuedVideo[0], backups: Array(issuedVideo.dropFirst()), retryBudget: retryBudget) {
         let audioURL = issuedAudio.first.flatMap { relay.register($0, backups: Array(issuedAudio.dropFirst()), retryBudget: retryBudget) }
         session = Session(player: nil, video: video, audio: audio, sample: sample, issuedVideo: issuedVideo,
-          issuedAudio: issuedAudio, avoidP2P: avoidP2P, bitsPerSecond: video.bandwidth + (audio?.bandwidth ?? 0), reload: { _, _ in },
+          issuedAudio: issuedAudio, avoidP2P: avoidP2P, bitsPerSecond: bitsPerSecond, reload: { _, _ in },
           downgrade: { false }, relayed: true, urls: [videoURL] + (audioURL.map { [$0] } ?? []))
         pendingGeneration = current
         log("多节点缓冲：\(pool.isEmpty ? "使用接口签发节点" : pool.map { CDNCatalog.label(for: $0) }.joined(separator: "、"))")
@@ -247,7 +271,7 @@ struct ProxyHealthFetcher: CDNRangeFetching {
       return nil
     }
     session = Session(player: nil, video: video, audio: audio, sample: sample, issuedVideo: issuedVideo,
-      issuedAudio: issuedAudio, avoidP2P: avoidP2P, bitsPerSecond: video.bandwidth + (audio?.bandwidth ?? 0), reload: { _, _ in },
+      issuedAudio: issuedAudio, avoidP2P: avoidP2P, bitsPerSecond: bitsPerSecond, reload: { _, _ in },
       downgrade: { false }, relayed: false, urls: [direct.video] + (direct.audio.map { [$0] } ?? []))
     pendingGeneration = current
     if let host = direct.video.host { log("单节点播放：\(CDNHost(host).map(CDNCatalog.label(for:)) ?? host)") }
@@ -267,6 +291,8 @@ struct ProxyHealthFetcher: CDNRangeFetching {
     session?.refresh = refresh
     if !pendingRecoveryPreserved {
       recovery = PlaybackRecovery(now: ProcessInfo.processInfo.systemUptime)
+      readRecovery = RelayReadRecovery()
+      relayPreservedRefreshes = 0
       refreshUsed = false; refreshAttempts = 0; recoveryAttempts = 0; automaticReloads = 0
     }
     progress = PlaybackProgress(position: player.time, presentedFrames: player.presentedFrames,
@@ -277,9 +303,11 @@ struct ProxyHealthFetcher: CDNRangeFetching {
       appendDirectCandidates(previous)
     }
     expiredStatus = 0
+    relayDeliveredBytes = 0
     player.onRecoverySeek = { [weak self] in
       guard let self, self.generation == ticket else { return }
       self.recoveryTask?.cancel(); self.recoveryTask = nil
+      self.readRecovery.invalidate()
       self.recovery.seek(now: ProcessInfo.processInfo.systemUptime)
       self.noteSeek()
     }
@@ -289,7 +317,10 @@ struct ProxyHealthFetcher: CDNRangeFetching {
     applyCache(to: player)
     monitor?.invalidate()
     monitor = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in
-      MainActor.assumeIsolated { self?.tick() }
+      MainActor.assumeIsolated {
+        guard let self, self.generation == ticket else { return }
+        self.tick()
+      }
     }
     // A stale result keeps the cached choice now and refreshes in the background.
     if settings.auto, automaticAlternativesAllowed, let resultsAt, settings.profile.age(of: resultsAt) != .fresh {
@@ -299,6 +330,7 @@ struct ProxyHealthFetcher: CDNRangeFetching {
 
   func detach() {
     generation += 1
+    readRecovery.invalidate()
     recovery.cancel()
     recoveryTask?.cancel(); recoveryTask = nil
     session?.player?.onRecoverySeek = nil
@@ -310,12 +342,24 @@ struct ProxyHealthFetcher: CDNRangeFetching {
     snapshot = .empty
   }
 
-  func noteSeek() { lastSeekAt = Date(); samples = []; stalledSince = nil }
+  private func cancelRelayObservation() {
+    // These bytes belonged to the old route. A signed URL for the same media is still
+    // usable; retryPlayback rechecks the current route restrictions after the await.
+    readRecovery.cancelWatch()
+  }
+
+  func noteSeek() {
+    cancelRelayObservation()
+    lastSeekAt = Date()
+    samples = []
+    stalledSince = nil
+  }
 
   // MARK: Manual control
 
   /// `nil` returns to automatic selection.
   func select(host: String?) {
+    cancelRelayObservation()
     manualHost = host
     relay.setManualHost(host)
     if !automaticAlternativesAllowed {
@@ -354,6 +398,7 @@ struct ProxyHealthFetcher: CDNRangeFetching {
 
   func setDisabled(_ host: String, _ disabled: Bool) {
     guard let value = CDNHost(host) else { return }
+    cancelRelayObservation()
     store.setDisabled(value, disabled)
     relay.setDisabled(Set(store.disabled.map(\.name)))
     candidates = candidates.map { CDNCandidate(host: $0.host, label: $0.label, source: $0.source,
@@ -383,50 +428,81 @@ struct ProxyHealthFetcher: CDNRangeFetching {
 
   // MARK: Benchmarking
 
+  private enum StartupEvent { case sample, timeout }
+
   /// Uses cached results when they are still within the refresh profile (stale ones refresh in
   /// the background after playback starts); otherwise runs the quick round within `budgetSeconds`.
   /// Quick results are published host by host, so a deadline that cuts the round short still
   /// leaves the fastest nodes (which answer first) available for the pool.
-  private func ensureResults(sample: URL?, issued: [URL], budgetSeconds: TimeInterval, generation current: Int) async {
+  private func ensureResults(sample: URL?, issued: [URL], budgetSeconds: TimeInterval, startupBitrate: Int?) async {
     if let cached = store.results(network: networkKey), settings.profile.age(of: cached.at) != .expired {
       results = cached.results; resultsAt = cached.at
       return
     }
-    let quickDone = Flag()
+    let current = generation, epoch = networkEpoch
+    let (events, signal) = AsyncStream<StartupEvent>.makeStream(bufferingPolicy: .bufferingNewest(1))
+    // merge() may retain a previous sustained result. Only this round's actual speeds
+    // count for startup, even when the retained host makes it into the relay pool.
+    var measured: [String: CDNBenchmarkResult] = [:]
+    let cutoff = ContinuousClock.now.advanced(by: .seconds(budgetSeconds))
     // One task owns both stages, so cancelling `backgroundProbe` stops the whole round.
     backgroundProbe = Task { [weak self] in
-      await self?.benchmark(sample: sample, issued: issued, quickOnly: true)
-      quickDone.value = true
-      guard let self, !Task.isCancelled, self.automaticAlternativesAllowed else { return }
+      await withTaskCancellationHandler {
+        await self?.benchmark(sample: sample, issued: issued, quickOnly: true) { result in
+          guard startupBitrate != nil, result.ok, result.mbps.isFinite, result.mbps > 0,
+            result.ttfbMs.isFinite, !MediaRelay.isProxyKey(result.host) else { return }
+          measured[result.host] = result
+          signal.yield(.sample)
+        }
+        signal.finish()
+      } onCancel: { signal.finish() }
+      guard let self, !Task.isCancelled, self.generation == current, self.networkEpoch == epoch,
+        self.automaticAlternativesAllowed else { return }
       // Finish the sustained stage in the background and re-weight the pool.
       await self.benchmark(sample: sample, issued: issued, quickOnly: false, finalistsOnly: true)
       guard !Task.isCancelled, self.generation == current else { return }
       self.applyPool(reason: "持续传输复测完成")
       self.backgroundProbe = nil
     }
-    let deadline = Date().addingTimeInterval(budgetSeconds)
-    while !quickDone.value, Date() < deadline, generation == current, !Task.isCancelled {
-      try? await Task.sleep(nanoseconds: 50_000_000)
+    let deadline = Task {
+      try await Task.sleep(until: cutoff, clock: .continuous)
+      signal.yield(.timeout)
+      signal.finish()
     }
-    if !quickDone.value, generation == current {
-      log("测速未在 \(String(format: "%.1f", budgetSeconds)) 秒内完成，先用已返回的节点开始播放")
+    defer { deadline.cancel(); signal.finish() }
+    for await event in events {
+      guard !Task.isCancelled, generation == current, networkEpoch == epoch else { return }
+      if event == .timeout {
+        log("测速未在 \(String(format: "%.1f", budgetSeconds)) 秒内完成，先用已返回的节点开始播放")
+        return
+      }
+      guard let startupBitrate, settings.auto, settings.multiSource, automaticAlternativesAllowed,
+        measured.count >= 2 else { continue }
+      // Require eligibility on fresh evidence alone as well as membership in the actual pool.
+      let fresh = currentPool(bitsPerSecond: startupBitrate, samples: Array(measured.values))
+      let selected = Set(currentPool(bitsPerSecond: startupBitrate)).intersection(fresh)
+      let speeds = selected.compactMap { recentStalled.contains($0.name) ? nil : measured[$0.name]?.mbps }
+      if speeds.count >= 2, speeds.contains(where: { $0 >= Double(startupBitrate) / 1_000_000 * 1.5 }) { return }
     }
   }
 
-  private func benchmark(sample: URL?, issued: [URL], quickOnly: Bool, finalistsOnly: Bool = false) async {
+  private func benchmark(sample: URL?, issued: [URL], quickOnly: Bool, finalistsOnly: Bool = false,
+    onQuickResult: (@MainActor @Sendable (CDNBenchmarkResult) -> Void)? = nil) async {
+    guard !Task.isCancelled else { return }
     let window = CDNCatalog.benchmarkWindow(candidates, preferred: manualHost.flatMap(CDNHost.init))
     let base = sample.map { CDNProber.targets(sample: $0, hosts: window.map(\.host), issued: issued) }
       ?? CDNProber.targets(sample: issued[0], hosts: [], issued: issued)
     let targets = manualHost.map { host in base.filter { $0.url.host?.lowercased() == host.lowercased() } } ?? base
     guard !targets.isEmpty else { return }
     // Results belong to the network they were measured on; a change mid-round discards them.
-    let epoch = networkEpoch, network = networkKey
+    let epoch = networkEpoch, network = networkKey, current = generation
     activeProbes += 1
     defer { activeProbes -= 1 }
     let publish: @Sendable (CDNBenchmarkResult) async -> Void = { [weak self] result in
       await MainActor.run { [weak self] in
-        guard let self, !Task.isCancelled, self.networkEpoch == epoch else { return }
+        guard let self, !Task.isCancelled, self.networkEpoch == epoch, self.generation == current else { return }
         self.merge([result])
+        onQuickResult?(result)
       }
     }
     let round: [CDNBenchmarkResult]
@@ -438,7 +514,7 @@ struct ProxyHealthFetcher: CDNRangeFetching {
     } else {
       round = quickOnly ? await prober.quick(targets, onResult: publish) : await prober.benchmark(targets)
     }
-    guard !Task.isCancelled, networkEpoch == epoch else { return }
+    guard !Task.isCancelled, networkEpoch == epoch, generation == current else { return }
     merge(round)
     // Proxied measurements depend on the proxy, not on this network: keep them out of the store.
     store.saveResults(results.filter { !MediaRelay.isProxyKey($0.host) }, network: network)
@@ -477,11 +553,12 @@ struct ProxyHealthFetcher: CDNRangeFetching {
   /// Hosts the relay should use: the manual choice, or the fastest successful nodes that
   /// are not disabled or recently stalled. `bitsPerSecond` is the stream's bitrate: when the
   /// fast nodes together cannot carry it (8K, slow network), slower nodes join the pool.
-  private func currentPool(bitsPerSecond: Int) -> [CDNHost] {
+  private func currentPool(bitsPerSecond: Int, samples: [CDNBenchmarkResult]? = nil) -> [CDNHost] {
     if let manualHost, let host = CDNHost(manualHost) { return [host] }
     guard settings.auto else { return [] }
     let disabled = store.disabled
     let stalled = Set(recentStalled)
+    let results = samples ?? self.results
     let speed = Dictionary(results.filter(\.ok).map { ($0.host, $0.mbps) }, uniquingKeysWith: max)
     let ranked = results.filter { $0.ok && $0.mbps > 0 }.sorted { $0.mbps > $1.mbps }
       .compactMap { CDNHost($0.host) }.filter { !disabled.contains($0) }
@@ -527,6 +604,13 @@ struct ProxyHealthFetcher: CDNRangeFetching {
   #if DEBUG
   /// Debug playback reports: runs the stall-recovery path as if the player had waited for data.
   func debugSimulateStall() { lastRecovery = nil; recover(reason: "模拟卡顿") }
+
+  /// Exercise the actual refresh continuation without waiting for a real stall.
+  func debugBeginAddressRefresh() -> Task<Void, Never>? {
+    guard !refreshUsed, session?.refresh != nil else { return nil }
+    retryPlayback()
+    return recoveryTask
+  }
   #endif
 
   // MARK: Proxy
@@ -536,9 +620,10 @@ struct ProxyHealthFetcher: CDNRangeFetching {
   /// Installs (or removes) the proxied path. Called at launch and whenever the proxy or its
   /// routing mode changes; a changed proxy invalidates earlier proxied measurements.
   func configureProxy(_ runtime: ProxyRuntime?, media: MediaRoute) {
+    let revision = runtime?.currentRevision ?? -1
+    if revision != proxyRevision || mediaRoute != media { cancelRelayObservation() }
     proxy = runtime
     mediaRoute = media
-    let revision = runtime?.currentRevision ?? -1
     if revision != proxyRevision {
       proxyRevision = revision
       proxyProbe?.cancel(); proxyProbe = nil; proxyProbeFailures = 0
@@ -703,14 +788,39 @@ struct ProxyHealthFetcher: CDNRangeFetching {
         startProxyProbe(sample: session.sample, issued: session.issuedVideo, reason: "代理测速完成")
       }
     }
-    let progressing = progress.sample(position: player.time, presentedFrames: player.presentedFrames,
-      presentationExpected: player.presentationExpected, requiresFrames: !player.audioOnly && !player.usesExternalMpv)
+    let progressing = readRecovery.isProgressing(
+      &progress, position: player.time, presentedFrames: player.presentedFrames,
+      presentationExpected: player.presentationExpected,
+      requiresFrames: !player.audioOnly && !player.usesExternalMpv, buffering: player.buffering)
     expiredStatus = session.relayed ? relay.expiredStatus(for: session.urls) : 0
-    let action = recovery.sample(now: ProcessInfo.processInfo.systemUptime, progressing: progressing,
+    let uptime = ProcessInfo.processInfo.systemUptime
+    let action = recovery.sample(
+      now: uptime, progressing: progressing,
       paused: player.paused, ended: player.eofReached, expired: expiredStatus != 0)
     if action == .fail { failRecovery(); return }
     if progressing { directAttemptWaitingAt = 0 }
-    if action == .retry { retryPlayback() }
+    // Observe the final pre-refresh tick before beginRefresh freezes the evidence.
+    let refreshing = action == .retry && !refreshUsed && session.refresh != nil
+    let retriedExisting = action == .retry && !refreshing && retryPlayback()
+    if session.relayed, self.session?.player === player, self.session?.urls == session.urls,
+      !recovery.terminal
+    {
+      if let bytes = relay.deliveredBytes(for: session.urls) { relayDeliveredBytes = bytes }
+      if let sample = relaySample(session, player: player),
+        readRecovery.sample(sample, now: ProcessInfo.processInfo.systemUptime,
+          progressing: progressing, retriedExisting: retriedExisting, chunkSize: relay.chunkSize),
+        let local = session.urls.first
+      {
+        // Keep the same registered sources, retry budget and watchdog. Only the reader changes.
+        progress = PlaybackProgress(
+          position: player.time, presentedFrames: player.presentedFrames,
+          presentationExpected: player.presentationExpected)
+        automaticReloads += 1
+        session.reload(local, session.urls.dropFirst().first)
+        return
+      }
+    }
+    if refreshing { retryPlayback() }
     if !session.relayed, !player.paused, !player.eofReached, recoveryTask == nil {
       // Share the remaining overall deadline among candidates; a dead primary cannot consume it all.
       let slice = min(6, max(1, recovery.remainingSeconds / Double(max(1, directCandidates.remaining + 1))))
@@ -743,6 +853,28 @@ struct ProxyHealthFetcher: CDNRangeFetching {
     }
   }
 
+  private func relaySample(_ session: Session, player: PlayerModel) -> RelayReadRecovery.Sample? {
+    guard let identity = player.recoveryIdentity else { return nil }
+    let automatic = canObserveRelay && player.engine != nil && !player.usesExternalMpv
+      && player.duration > 0 && session.urls.count == (session.audio == nil ? 1 : 2)
+    let delivery = automatic && player.buffering && player.knownBufferedAhead == 0
+      ? relay.recoveryDelivery(for: session.urls) : nil
+    return .init(generation: generation, position: player.time, mediaClock: player.mediaClock,
+      bufferedAhead: player.knownBufferedAhead, video: delivery?.first, audio: delivery?.dropFirst().first,
+      buffering: player.buffering, paused: player.paused || !player.playbackIntended || player.browsingSuspended,
+      ended: player.eofReached, failed: player.error != nil || player.terminalFailure || expiredStatus != 0,
+      automaticRelay: automatic, identity: identity, bufferWaitRevision: player.bufferWaitRevision)
+  }
+
+  static func unchanged(_ current: MediaStream?, _ refreshed: MediaStream?) -> Bool {
+    guard current == refreshed else { return false }
+    guard let current, let refreshed else { return true }
+    // Compare the signed spelling too, before any filtering of backups by node policy.
+    return ([current.url] + current.backupURLs).elementsEqual([refreshed.url] + refreshed.backupURLs) {
+      $0.absoluteString.utf8.elementsEqual($1.absoluteString.utf8)
+    }
+  }
+
   private func failRecovery() {
     guard let player = session?.player else { return }
     recovery.cancel()
@@ -756,19 +888,37 @@ struct ProxyHealthFetcher: CDNRangeFetching {
       : "播放地址已失效，自动重试后仍无法播放。请重试以重新获取播放地址。")
   }
 
+  /// A pause changes presentation intent, not the media whose address expired. Only the
+  /// stricter decision to reuse the existing reader also needs unchanged playback intent.
+  private func refreshedSession(
+    _ player: PlayerModel, generation ticket: Int, urls: [URL],
+    identity: PlayerModel.RecoveryIdentity?
+  ) -> Session? {
+    guard !Task.isCancelled, generation == ticket, !recovery.terminal,
+      let live = session, live.player === player
+    else { return nil }
+    if live.relayed {
+      guard let identity, live.urls == urls, player.recoveryIdentity?.media == identity.media
+      else { return nil }
+    }
+    return live
+  }
+
   /// A single playurl refresh per session. Its result cannot outlive close, seek or another load.
-  private func retryPlayback() {
-    guard let session, let player = session.player, !recovery.terminal else { return }
+  @discardableResult private func retryPlayback() -> Bool {
+    guard let session, let player = session.player, !recovery.terminal else { return false }
     recoveryAttempts += 1
     if !refreshUsed, let refresh = session.refresh {
+      readRecovery.beginRefresh()
       refreshUsed = true; refreshAttempts += 1
-      let current = generation
+      let current = generation, urls = session.urls, identity = player.recoveryIdentity
       recoveryTask = Task { [weak self, weak player] in
         defer { if let self, self.generation == current { self.recoveryTask = nil } }
         do {
           let (video, audio) = try await refresh()
-          guard let self, let player, !Task.isCancelled, self.generation == current,
-            let live = self.session, live.player === player, !self.recovery.terminal else { return }
+          guard let self, let player,
+            let live = self.refreshedSession(player, generation: current, urls: urls, identity: identity)
+          else { return }
           let videoURLs = Self.issued(video, avoidP2P: live.avoidP2P)
           let audioURLs = audio.map { Self.issued($0, avoidP2P: live.avoidP2P) } ?? []
           var updated = live
@@ -783,6 +933,15 @@ struct ProxyHealthFetcher: CDNRangeFetching {
             : PlaybackNodePolicy.restrictedURLs(audioURLs, current: nil, manualHost: self.manualHost)
           guard !relayVideo.isEmpty, audioURLs.isEmpty || !relayAudio.isEmpty else {
             self.log("刷新地址未包含所选节点，继续等待当前播放")
+            return
+          }
+          if live.relayed, player.recoveryIdentity == identity,
+            Self.unchanged(live.video, video), Self.unchanged(live.audio, audio),
+            live.issuedVideo == videoURLs, live.issuedAudio == audioURLs,
+            let sample = self.relaySample(live, player: player),
+            self.readRecovery.preserveAfterRefresh(sample, now: ProcessInfo.processInfo.systemUptime,
+              chunkSize: self.relay.chunkSize) {
+            self.relayPreservedRefreshes += 1
             return
           }
           if live.relayed, let local = self.relay.register(videoURLs[0], backups: Array(videoURLs.dropFirst()), retryBudget: self.retryBudget) {
@@ -814,6 +973,8 @@ struct ProxyHealthFetcher: CDNRangeFetching {
             self.activeHost = videoURL.host
           }
           self.session = updated
+          self.readRecovery.didRefresh()
+          self.relayDeliveredBytes = 0
           self.log("已重新获取播放地址，自动重试一次")
           self.automaticReloads += 1
           live.reload(videoURL, audioURL)
@@ -821,16 +982,22 @@ struct ProxyHealthFetcher: CDNRangeFetching {
           // Identity rejection is cancellation even when Task.isCancelled is still false.
           return
         } catch {
-          guard let self, !Task.isCancelled, self.generation == current else { return }
+          guard let self, let player,
+            let live = self.refreshedSession(player, generation: current, urls: urls, identity: identity)
+          else { return }
           self.log("重新获取播放地址失败，继续尝试可用节点")
-          self.retryExisting(self.session ?? session)
+          self.retryExisting(live)
         }
       }
-    } else { retryExisting(session) }
+      return false
+    } else {
+      return retryExisting(session)
+    }
   }
 
-  private func retryExisting(_ session: Session) {
-    guard !recovery.terminal else { return }
+  /// True only when a synchronous relay retry kept the current reader alive.
+  @discardableResult private func retryExisting(_ session: Session) -> Bool {
+    guard !recovery.terminal else { return false }
     lastRecovery = nil
     if !session.relayed {
       _ = advanceDirect(session)
@@ -840,8 +1007,11 @@ struct ProxyHealthFetcher: CDNRangeFetching {
       if session.player?.error != nil, let local = session.urls.first {
         automaticReloads += 1
         session.reload(local, session.urls.dropFirst().first)
+      } else {
+        return true
       }
     }
+    return false
   }
 
   private func appendDirectCandidates(_ session: Session) {
@@ -922,6 +1092,8 @@ struct ProxyHealthFetcher: CDNRangeFetching {
     let required = Double(session.bitsPerSecond) / 1_000_000
     guard capacity > 0, capacity < required * 1.1 else { return }
     if session.downgrade() {
+      if session.relayed { recoveryTask?.cancel() }
+      readRecovery.invalidate()
       lastDowngrade = now; stallTimes = []
       log(String(format: "网络约 %.1f Mbps，低于码率 %.1f Mbps，已自动降低一档画质", capacity, required))
     }
@@ -951,13 +1123,14 @@ struct ProxyHealthFetcher: CDNRangeFetching {
 
   // MARK: Helpers
 
-  private func networkChanged(_ key: String, satisfied: Bool) {
+  func networkChanged(_ key: String, satisfied: Bool) {
     proxy?.networkChanged(online: satisfied)
     guard key != networkKey else { return }
     let first = networkKey == "unknown"
     networkKey = key
     guard !first else { return }
     log("网络环境变化，测速结果作废")
+    cancelRelayObservation()
     networkEpoch += 1
     backgroundProbe?.cancel(); backgroundProbe = nil
     results = []; resultsAt = nil
@@ -979,8 +1152,6 @@ struct ProxyHealthFetcher: CDNRangeFetching {
     let normal = usable.filter { !PlaybackSelector.isP2P($0) }
     return normal.isEmpty ? (usable.isEmpty ? all : usable) : normal
   }
-
-  @MainActor private final class Flag { var value = false }
 
   func label(_ host: String) -> String {
     if MediaRelay.isProxyKey(host) { return label(MediaRelay.hostName(ofKey: host)) + " · 代理" }

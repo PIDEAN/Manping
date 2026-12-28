@@ -14,7 +14,7 @@ struct VideoDetailPage: View {
   @State private var networkShown = CDNPanel.debugOpen
   @State private var scrubbing = false
   @State private var stageWidth: CGFloat = 900
-  @AppStorage(PlayerPreferences.sidebarHiddenKey) private var sidebarHidden = false
+  @PlaybackSidebarHidden private var sidebarHidden: Bool
   /// Full screen: the picture fills the window; the right column's own setting is kept.
   @Environment(\.immersivePlayback) private var immersive
   @Environment(\.colorScheme) private var scheme
@@ -182,7 +182,7 @@ struct VideoDetailPage: View {
   /// README demo (Debug only) plays a local file over them, so the page follows the real player.
   private var fixturePlayback: Bool {
     #if DEBUG
-    if DemoConfig.playsLocalMedia { return false }
+    if DemoConfig.playsLocalMedia || DebugFullScreenProbe.localMedia != nil { return false }
     #endif
     return model.usesUIFixtures
   }
@@ -251,6 +251,7 @@ struct VideoDetailPage: View {
           if model.appSettings.bool(.bottomProgress) {
             PlaybackProgressBar(clock: player.clock, duration: displayDuration, override: fixturePlayback ? fixtureTime : nil)
               .opacity(controlsShown ? 0 : 1).animation(.easeOut(duration: 0.2), value: controlsShown)
+              .environment(\.playerChromeVisible, !controlsShown)
           }
           playerControls.playerChromeFade(controlsShown)
         }
@@ -280,8 +281,9 @@ struct VideoDetailPage: View {
     return PlayerControlPanel(chrome: chrome) {
       PlaybackTimeline(clock: player.clock, duration: displayDuration, override: fixturePlayback ? fixtureTime : nil,
         preview: videoShot, density: timelineDensity, chapters: timelineChapters, markers: model.aiMarks(for: model.aiMediaKey),
-        bufferedAhead: { [player] in player.bufferedAhead }, scrubbing: { scrubbing = $0 }) { position in
-        if fixturePlayback { fixtureTime = position } else { player.seek(position) }
+        bufferedAhead: { [weak player] in player?.bufferedAhead ?? 0 },
+        scrubbing: { [state = $scrubbing] in state.wrappedValue = $0 }) { [weak player, fixturePlayback, time = $fixtureTime] position in
+        if fixturePlayback { time.wrappedValue = position } else { player?.seek(position) }
       }
       PlayerBarRow(model: model, player: player, layout: layout, page: barPage, cdn: model.cdn,
         danmakuShown: $danmakuSettingsShown, networkShown: $networkShown, volumeShown: $showingVolume,
@@ -367,7 +369,7 @@ struct VideoDetailPage: View {
       }
     }
     #endif
-    return player.timeline.density(duration: displayDuration)
+    return player.danmakuDensity(duration: displayDuration)
   }
   private func restoreTemporarySpeed() {
     player.endTemporarySpeed()
@@ -386,8 +388,7 @@ struct VideoDetailPage: View {
       HStack(spacing: 10) {
         Button { model.openSpaceKeepingPlayback(details.uploader.mid) } label: {
           HStack(spacing: 10) {
-            CachedImage(url: details.uploader.avatar)
-              .frame(width: 38, height: 38).clipShape(Circle())
+            Thumbnail(url: details.uploader.avatar, width: 38, height: 38).clipShape(Circle())
               .overlay(Circle().strokeBorder(Theme.separator(scheme), lineWidth: 0.5))
             VStack(alignment: .leading, spacing: 2) {
               Text(details.uploader.name).font(Theme.Font.headline)
@@ -399,7 +400,9 @@ struct VideoDetailPage: View {
           .background(uploaderHovered ? Theme.selectedFill(scheme) : Color.clear, in: RoundedRectangle(cornerRadius: Theme.Radius.sm))
         }
         .buttonStyle(.plain).disabled(details.uploader.mid <= 0)
-        .help("进入 UP 主空间").onHover { uploaderHovered = $0 }
+        // SwiftUI can keep the last hover responder after the playback page disappears.
+        // Retain only its highlight binding, never the page and its old player.
+        .help("进入 UP 主空间").onHover { [hover = $uploaderHovered] in hover.wrappedValue = $0 }
         Spacer()
         Button(interactions.following.map { $0 ? "已关注" : "关注" } ?? "关注状态…") {
           guard let aid = details.video.aid, aid > 0 else { return }
@@ -603,7 +606,7 @@ struct VideoDetailPage: View {
 
   private func partThumbnailCard(_ part: VideoPart, cover: URL?) -> some View {
     HStack(alignment: .top, spacing: 10) {
-      CachedImage(url: part.cover ?? cover).frame(width: 112, height: 63)
+      Thumbnail(url: part.cover ?? cover, width: 112, height: 63)
         .clipShape(RoundedRectangle(cornerRadius: Theme.Radius.sm, style: .continuous))
         .overlay(alignment: .bottomTrailing) { MediaBadge(text: clock(Double(part.duration))).padding(4) }
       VStack(alignment: .leading, spacing: 4) {

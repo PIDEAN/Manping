@@ -135,7 +135,7 @@ public struct LiveGiftQuote: Sendable, Equatable, Identifiable {
     self.expiresAt = expiresAt
   }
 }
-public struct LiveGiftConfirmation: Sendable {
+public struct LiveGiftConfirmation: Sendable, Equatable {
   public let nonce: UUID
   public let quote: LiveGiftQuote
   public let expiresAt: TimeInterval

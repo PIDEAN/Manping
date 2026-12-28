@@ -79,6 +79,7 @@ public struct DanmakuTimeline: Sendable {
     let comment: DanmakuComment
     // A checkpoint verifies that a cached viewport still shares this append-only prefix.
     let revision: UUID
+    let allowed: Bool
   }
   private struct Lane {
     var start = -Double.infinity
@@ -105,15 +106,20 @@ public struct DanmakuTimeline: Sendable {
   public private(set) var scrollingDurationScale: Double = 1
   /// Shield applied while laying out; hidden lines keep no lane.
   public private(set) var filter = DanmakuFilter()
-  private var matcher = DanmakuFilter().compiled()
-  public init(comments: [DanmakuComment], lanes: Int = 16, duration: Double = 8) {
+  private var matcher: DanmakuFilter.Matcher
+  public init(comments: [DanmakuComment], lanes: Int = 16, duration: Double = 8,
+    filter: DanmakuFilter = DanmakuFilter(), speed: Double = 1) {
+    self.filter = filter
+    self.speed = Self.normalizedSpeed(speed)
+    let matcher = filter.compiled()
+    self.matcher = matcher
     self.duration = max(1, duration)
     self.lanes = [Lane](repeating: Lane(), count: max(1, lanes))
     bottomUntil = [Double](repeating: -Double.infinity, count: max(1, lanes / 2))
     let revision = revision
     self.comments = comments.filter { $0.time.isFinite }.sorted(by: { $0.time < $1.time })
-      .map { StoredComment(comment: $0, revision: revision) }
-    for stored in self.comments { place(stored.comment) }
+      .map { StoredComment(comment: $0, revision: revision, allowed: matcher.allows($0)) }
+    for stored in self.comments { place(stored) }
   }
   public var count: Int { entries.count }
   /// Comment density over the video, `bins` buckets scaled to 0…1 (peak = 1). Counts every
@@ -134,7 +140,7 @@ public struct DanmakuTimeline: Sendable {
   }
   /// Lays the lanes out again for a new speed: a slower crawl needs wider gaps.
   public mutating func setSpeed(_ value: Double) {
-    let clamped = value.isFinite ? min(2, max(0.5, value)) : 1
+    let clamped = Self.normalizedSpeed(value)
     guard clamped != speed else { return }
     speed = clamped
     relayout()
@@ -150,8 +156,15 @@ public struct DanmakuTimeline: Sendable {
   public mutating func setFilter(_ value: DanmakuFilter) {
     guard value != filter else { return }
     filter = value
-    matcher = value.compiled()
+    let matcher = value.compiled()
+    self.matcher = matcher
+    comments = comments.map {
+      StoredComment(comment: $0.comment, revision: $0.revision, allowed: matcher.allows($0.comment))
+    }
     relayout()
+  }
+  private static func normalizedSpeed(_ value: Double) -> Double {
+    value.isFinite ? min(2, max(0.5, value)) : 1
   }
   private static func normalizedScrollingDurationScale(_ value: Double) -> Double {
     value.isFinite ? max(1, value) : 1
@@ -161,7 +174,7 @@ public struct DanmakuTimeline: Sendable {
     entries.removeAll(keepingCapacity: true)
     lanes = [Lane](repeating: Lane(), count: lanes.count)
     bottomUntil = [Double](repeating: -Double.infinity, count: bottomUntil.count)
-    for stored in comments { place(stored.comment) }
+    for stored in comments { place(stored) }
   }
   /// Live chat: adds a comment at the current media clock. Comments must arrive in time order
   /// (a reload that restarts the clock should start a new timeline). Lines that scrolled off
@@ -170,8 +183,13 @@ public struct DanmakuTimeline: Sendable {
     if let last = comments.last, comment.time < last.comment.time { return false }
     guard comment.time.isFinite else { return false }
     revision = UUID()
-    comments.append(StoredComment(comment: comment, revision: revision))
-    let placed = place(comment)
+    return appendStored(StoredComment(comment: comment, revision: revision, allowed: matcher.allows(comment)))
+  }
+  /// The viewport consumes the source's already-filtered suffix, not its mutable matcher.
+  private mutating func appendStored(_ stored: StoredComment) -> Bool {
+    let comment = stored.comment
+    comments.append(stored)
+    let placed = place(stored)
     if comments.count > 1_500 {
       let cutoff = comment.time - duration * 4
       if let keep = comments.firstIndex(where: { $0.comment.time >= cutoff }), keep > 0 {
@@ -211,7 +229,10 @@ public struct DanmakuTimeline: Sendable {
           || (source.comments.indices.contains(checkpoint) && source.comments[checkpoint].revision == lastCommentRevision)
         if sourceLayoutRevision == source.layoutRevision, timeline.scrollingDurationScale == scale,
           sourceEnd <= source.endCommentIndex, sharesPrefix {
-          for stored in source.comments.suffix(source.endCommentIndex - sourceEnd) { timeline.append(stored.comment) }
+          for stored in source.comments.suffix(source.endCommentIndex - sourceEnd) {
+            timeline.revision = UUID()
+            _ = timeline.appendStored(stored)
+          }
         } else {
           timeline = source
           timeline.setScrollingDurationScale(scale)
@@ -229,8 +250,9 @@ public struct DanmakuTimeline: Sendable {
       return total + (scalar.isASCII ? 0.56 : 1)
     }
   }
-  @discardableResult private mutating func place(_ comment: DanmakuComment) -> Bool {
-    guard matcher.allows(comment) else { return false }
+  @discardableResult private mutating func place(_ stored: StoredComment) -> Bool {
+    guard stored.allowed else { return false }
+    let comment = stored.comment
     let time = comment.time
     let fixedDuration = duration / speed
     let crossing = fixedDuration * scrollingDurationScale

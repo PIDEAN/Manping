@@ -13,11 +13,17 @@
 
 随附 dylib 和 FFmpeg 可执行文件的许可全文在 `Libraries/`，由 `scripts/collect_licenses.py` 从对应 Homebrew keg 原样复制，`Libraries/README.md` 列出每个库的来源版本与 SPDX 许可。
 
-`Dependencies.lock.json` 记录当前 patched mpv + FFmpeg executable 的精确输入闭包：44 个 dylib，及独立 FFmpeg executable 的 input SHA-256。旧 Homebrew-only 48 库清单已替换；当前不包含 libarchive/libb2/liblz4/libzstd。`scripts/bundle.py` 在 copy/rewrite 前校验 closure 集合、所有 input SHA、MpvBuild 完整元数据和三份固定 patch SHA；缺项、多项和 hash 变化均失败，只有显式 `--update-lock` 更新输入锁。默认使用 `.build/mpv-build/libmpv.2.dylib`；缺失时提示 `python3 scripts/build_mpv.py`。
+`Dependencies.lock.json` 记录当前 patched mpv + FFmpeg executable 的精确输入闭包：44 个 dylib，及独立 FFmpeg executable 的 input SHA-256。旧 Homebrew-only 48 库清单已替换；当前不包含 libarchive/libb2/liblz4/libzstd。`scripts/bundle.py` 在 copy/rewrite 前校验 closure 集合、所有 input SHA、MpvBuild 完整元数据和六份固定 patch SHA；缺项、多项和 hash 变化均失败，只有显式 `--update-lock` 更新输入锁。默认使用 `.build/mpv-build/libmpv.2.dylib`；缺失时提示 `python3 scripts/build_mpv.py`。
 
 app 内 `Resources/BundleManifest.json` 记录每个 Mach-O 的 relative bundledPath、arm64、改写后的 dependencies、inputSHA256 和签名阶段。dylib/FFmpeg 的 signedSHA256 为最终值；主 executable 明确标为 `before-app-resource-seal`，因为 whole-app signing 会改变其 resource seal。app 外同级 `BundleManifest.json` 在 whole-app signing 后记录全部 46 个 Mach-O 的最终 signedSHA256，并执行 strict codesign verification；外置清单不受 app resource seal 保护，验真须自行重算 SHA。不能把改写后的 SHA 当成 source input SHA。
 
-`build_mpv.py` 每次从已验证 archive 干净解压并应用三份 hash 固定的 patch，同时重新创建 build 目录；不再依赖 reverse-applicable patch 认定整个源码树干净。
+`build_mpv.py` 每次从已验证的源码包重新解压，按 SHA-256 核对六份补丁并重新创建构建目录。`mpv-0.41.0-libmpv-swap-fences.patch` 移植了 Dudemanguy 的 [mpv 上游改动 f74adc4](https://github.com/mpv-player/mpv/commit/f74adc4243bd9e1a8ee96d187c939e6232510650)。它只在有交换缓冲回调的路径上创建呈现同步对象。构建参数和本次输入的哈希见 `Dependencies.lock.json`。
+
+`mpv-0.41.0-hidden-frames.patch` 是本项目的可选扩展。窗口不可见时，捆绑库可在锁内确认并消费运动帧，省去该帧的 GPU 绘制，并在下次实际绘制前清空插值和输出缓存。缺少 `manping_mpv_consume_hidden_v1` 的外部或旧版 libmpv 继续绘制到离屏帧缓冲。另一个可选接口 `manping_mpv_render_current_v1` 在同一把锁内检查待呈现帧并引用当前图像，供原始尺寸截图使用。它不取走下一帧，也不触发交换。缺少该接口时，截图沿用公开的 `NEXT_FRAME_INFO` 检查。
+
+同一补丁让捆绑库在呈现超时后请求重绘，按 VO 的帧编号排除跳转前保留的图像。私有只读属性 `manping-capture-ready-v1` 供暂停截图确认跳转、步进和帧交接已经完成。旧库仍可使用公开的 `seeking` 属性。
+
+可选接口 `manping_mpv_retire_v1` 只在关闭播放器和复用引擎时切换帧交接状态。关闭时取消旧画面的消费和交换等待。再次使用引擎时，只有匹配本次载入的回调和新视频帧才能恢复交接。旧版 libmpv 缺少该符号时仍沿用原有关闭流程。播放中的超时、暂停、片尾和截图规则不变。
 
 对外分发构建产物（例如 GitHub Release）时，须保留本目录的全部许可，并提供对应源码与构建说明：本仓库源码、`patches/` 与 `scripts/build_mpv.py` 固定的 mpv 0.41.0 源码、以及 `Dependencies.lock.json` 列出的 FFmpeg 等依赖版本。动态链接或 ad-hoc 签名不能代替 GPL/LGPL 的分发义务。
 

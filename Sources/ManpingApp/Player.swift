@@ -14,7 +14,69 @@ private final class EngineReference: @unchecked Sendable {
   /// Poll ticks (10 Hz) and the load whose source transfer is known; only the poll queue uses them.
   var tick = 0
   var gammaGeneration = -2
+  var videoSelected = false
   init(_ pointer: OpaquePointer) { self.pointer = pointer }
+}
+
+/// A single outstanding client read. Only the main actor may submit another
+/// read, after checking that the surface and its engine still belong to us.
+@MainActor final class VideoFramePreparation {
+  enum Sample: Sendable {
+    case busy, unavailable
+    case ready(width: Double, height: Double, pts: Double?)
+  }
+
+  let deadline: DispatchTime
+  private let channel = AsyncStream<Sample>.makeStream()
+
+  init(deadline: DispatchTime = .now() + .seconds(2)) {
+    self.deadline = deadline
+  }
+
+  func cancel() { channel.continuation.finish() }
+
+  func prepare(
+    paused: Bool, on queue: DispatchQueue, current: () -> Bool,
+    sample: @escaping @Sendable () -> Sample
+  ) async -> VideoFrameRequest? {
+    let (samples, continuation) = channel
+    let deadline = deadline
+    defer { continuation.finish() }
+    DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: deadline) {
+      continuation.finish()
+    }
+    var attempt = 0
+    var iterator = samples.makeAsyncIterator()
+    while current(), !Task.isCancelled, .now() < deadline {
+      let delay = attempt < 4 ? 8 : (attempt < 10 ? 20 : 50)
+      queue.async {
+        guard DispatchTime.now() < deadline else {
+          continuation.finish()
+          return
+        }
+        let result = sample()
+        if case .busy = result {
+          // Let pending commands, hooks and events run between samples.
+          queue.asyncAfter(deadline: .now() + .milliseconds(delay)) { continuation.yield(.busy) }
+        } else {
+          continuation.yield(result)
+        }
+      }
+      guard let result = await iterator.next(), current(), !Task.isCancelled, .now() < deadline
+      else { return nil }
+      switch result {
+      case .busy: attempt += 1
+      case .unavailable: return nil
+      case .ready(let width, let height, let pts):
+        guard width.isFinite, height.isFinite, width >= 16, height >= 16 else { return nil }
+        let scale = min(1, 3840 / max(width, height))
+        return VideoFrameRequest(
+          width: Int(width * scale), height: Int(height * scale), paused: paused,
+          pauseTime: pts, deadline: deadline)
+      }
+    }
+    return nil
+  }
 }
 
 // Tags public EOF property samples with the load that produced them.
@@ -53,7 +115,11 @@ private final class PlaybackEOFGeneration: @unchecked Sendable {
   func checkout(signature: String) -> OpaquePointer? {
     guard let current = parked else { return nil }
     parked = nil; eviction?.cancel(); eviction = nil
-    if current.signature == signature { reuses += 1; return current.engine }
+    if current.signature == signature {
+      bili_mpv_checkout(current.engine)
+      reuses += 1
+      return current.engine
+    }
     destroy(current.engine)
     return nil
   }
@@ -120,7 +186,9 @@ private final class PlaybackEOFGeneration: @unchecked Sendable {
   /// mpv `paused-for-cache`: playback is waiting for network data.
   @Published private(set) var buffering = false
   /// Seconds of media buffered ahead of the playhead (`demuxer-cache-duration`).
-  private(set) var bufferedAhead: Double = 0
+  private(set) var knownBufferedAhead: Double?
+  var bufferedAhead: Double { knownBufferedAhead ?? 0 }
+  private(set) var bufferWaitRevision = 0
   @Published private(set) var eofReached = false
   private var eofArmed = false
   private(set) var terminalFailure = false
@@ -133,17 +201,32 @@ private final class PlaybackEOFGeneration: @unchecked Sendable {
   }
   private let eofGeneration = PlaybackEOFGeneration()
   @Published var paused = false
+  private(set) var videoStartup = VideoStartup.idle {
+    didSet {
+      if videoStartup != oldValue { surface?.setVideoStartup(videoStartup) }
+    }
+  }
   private var confirmedEnginePause: Bool?
+  private var pendingPauseRevision: Int?
   private(set) var liveTextPauseAnalyses = 0
   private(set) var liveTextResumeClears = 0
   let playbackIdentity = UUID()
   private(set) var browsingSuspended = false
   private(set) var playbackIntended = true
+  private var displayRevision = 0
+  /// A queued poll may still publish the old pause flag. Only a newer intent can
+  /// supersede a resume, including a pause followed immediately by another play.
+  var displayResumeIntent: Int? {
+    guard playbackIntended, !browsingSuspended, !closing, !terminalFailure, !eofReached,
+      !audioOnly, external == nil, pending == nil else { return nil }
+    return displayRevision
+  }
   var powerAssertionHeld: Bool { sleepGuard.held }
   var onExplicitPlay: (() -> Void)?
   /// All loads and playback entry points obey the same gate, including delayed CDN loads.
   func suspendForBrowsing() {
     browsingSuspended = true
+    surface?.cancelPauseFrame()
     set("pause", "yes")
     surface?.setPlaybackActive(false)
     sleepGuard.release()
@@ -157,29 +240,63 @@ private final class PlaybackEOFGeneration: @unchecked Sendable {
     set("pause", "no")
   }
   /// 仅播放声音: video decoding off for this session (music, podcasts, saving power).
-  @Published private(set) var audioOnly = PlayerModel.sessionAudioOnly
+  @Published private(set) var audioOnly = PlayerModel.sessionAudioOnly {
+    didSet {
+      if audioOnly != oldValue { surface?.audioOnlyChanged() }
+    }
+  }
+  var danmakuEnabled: Bool { commentsEnabled && !audioOnly }
   static var sessionAudioOnly = false
   /// Live rooms always show video: the session preference applies to videos and episodes.
   func suspendAudioOnly() { audioOnly = false }
   func setAudioOnly(_ on: Bool) {
     guard on != audioOnly else { return }
+    displayRevision &+= 1
     audioOnly = on; Self.sessionAudioOnly = on
-    if on { liveText.clear() }
+    if on {
+      liveText.clear()
+      surface?.cancelCaptures()
+    }
     set("vid", on ? "no" : "auto")
   }
   /// The frame on screen at the video's display size (longest side at most 3840 px).
   func captureFrame() async -> CGImage? {
-    guard let engine, external == nil else { return nil }
-    let reference = EngineReference(engine)
-    let size: (Double, Double) = await withCheckedContinuation { continuation in
-      queue.async {
-        continuation.resume(returning: (bili_mpv_number(reference.pointer, "video-params/dw"),
-          bili_mpv_number(reference.pointer, "video-params/dh")))
-      }
+    guard let engine, let surface else { return nil }
+    let preparation = VideoFramePreparation()
+    let media = generation
+    let presentation = surface.captureGeneration
+    let wantsPause = paused
+    func current() -> Bool {
+      !Task.isCancelled && !closing && !terminalFailure && !audioOnly && external == nil
+        && pending == nil && generation == media && self.engine == engine
+        && self.surface === surface && surface.canCaptureVideoFrame
+        && surface.captureGeneration == presentation
     }
-    guard size.0.isFinite, size.1.isFinite, size.0 >= 16, size.1 >= 16 else { return nil }
-    let scale = min(1, 3840 / max(size.0, size.1))
-    return await surface?.captureVideoFrame(width: Int(size.0 * scale), height: Int(size.1 * scale))
+    guard current() else { return nil }
+    let reference = EngineReference(engine)
+    surface.beginPreparation(preparation)
+    defer { surface.endPreparation(preparation) }
+    let request = await preparation.prepare(paused: wantsPause, on: queue, current: current) {
+      let handle = reference.pointer
+      guard bili_mpv_load_inflight(handle) == 0, bili_mpv_video_stage_get(handle) != BILI_VIDEO_IDLE
+      else { return .unavailable }
+      var pts = 0.0
+      var known = false
+      if wantsPause {
+        // A frame-step briefly unpauses. The layer keeps servicing the VO
+        // independently while this client waits for the final paused image.
+        guard bili_mpv_capture_state_get(handle) != BILI_CAPTURE_BUSY,
+          bili_mpv_flag(handle, "pause") != 0
+        else { return .busy }
+        known = bili_mpv_number_checked(handle, "time-pos", &pts) >= 0 && pts.isFinite
+      }
+      return .ready(
+        width: bili_mpv_number(handle, "video-params/dw"),
+        height: bili_mpv_number(handle, "video-params/dh"), pts: known ? pts : nil)
+    }
+    guard let request, current() else { return nil }
+    let image = await surface.captureVideoFrame(request)
+    return current() && .now() < request.deadline ? image : nil
   }
   /// Live Text over the paused frame (设置 › 播放控制 › 暂停时识别画面文字).
   let liveText = LiveTextController()
@@ -238,10 +355,27 @@ private final class PlaybackEOFGeneration: @unchecked Sendable {
   /// Lanes are laid out for the current danmaku speed, including timelines assigned later.
   var timeline = DanmakuTimeline(comments: []) {
     didSet {
+      cachedDensity = nil
       timeline.setFilter(effectiveDanmakuFilter); timeline.setSpeed(danmakuSpeed)
       // The render thread draws from a published copy.
       surface?.danmakuTimelineChanged()
     }
+  }
+  // View invalidations (volume, hover, menus) should not rescan every line of a long video.
+  private var cachedDensity: (duration: Double, values: [Double])?
+  func danmakuDensity(duration: Double) -> [Double] {
+    guard duration.isFinite, duration > 0 else { return [] }
+    if let cachedDensity, cachedDensity.duration == duration { return cachedDensity.values }
+    let values = timeline.density(duration: duration)
+    cachedDensity = (duration, values)
+    return values
+  }
+  /// Build the loaded timeline with its actual shield and speed before laying out any lanes.
+  func replaceDanmaku(comments: [DanmakuComment], lanes: Int = 16, duration: Double = 8) {
+    // A loaded timeline can arrive after playback has settled, without another UI event.
+    objectWillChange.send()
+    timeline = DanmakuTimeline(comments: comments, lanes: lanes, duration: duration,
+      filter: effectiveDanmakuFilter, speed: danmakuSpeed)
   }
   private let queue = DispatchQueue(label: "io.github.pidean.manping.mpv.commands", qos: .userInitiated)
   private var poll: DispatchSourceTimer?
@@ -362,7 +496,10 @@ private final class PlaybackEOFGeneration: @unchecked Sendable {
       // Unavailable while a file is opening; the clock then keeps the requested start position.
       let timeKnown = bili_mpv_number_checked(handle, "time-pos", &time) >= 0 && time.isFinite
       let duration = bili_mpv_number(handle, "duration")
-      let paused = bili_mpv_flag(handle, "pause") != 0
+      let paused = Self.samplePause(loading: bili_mpv_load_inflight(handle) != 0) {
+        let flag = bili_mpv_poll_pause(handle)
+        return flag < 0 ? nil : flag != 0
+      }
       let waitingForCache = bili_mpv_flag(handle, "paused-for-cache") > 0
       let idle = bili_mpv_flag(handle, "idle-active") != 0
       let speed = bili_mpv_number(handle, "speed")
@@ -370,7 +507,7 @@ private final class PlaybackEOFGeneration: @unchecked Sendable {
       // frame. Read with this thread's host time, not when the main thread gets around to it.
       var audioTime: Double = 0
       let audioKnown = bili_mpv_number_checked(handle, "audio-pts", &audioTime) >= 0 && audioTime.isFinite && audioTime >= 0
-      if timeKnown || audioKnown {
+      if let paused, timeKnown || audioKnown {
         danmakuClock.update(.init(host: CACurrentMediaTime(), media: audioKnown ? audioTime : time,
           playing: !paused && !waitingForCache && !idle && !reachedEnd, speed: speed))
       }
@@ -422,6 +559,14 @@ private final class PlaybackEOFGeneration: @unchecked Sendable {
           reference.gammaGeneration = sampledGeneration
         }
       }
+      // A sound-only file can have vid=auto without any selected video. Reuse
+      // the existing size sample and check the track only when size is unknown.
+      if paused == nil || idle {
+        reference.videoSelected = false
+      } else if !reference.videoSelected || slow {
+        reference.videoSelected = displayAspect != nil || bili_mpv_number(handle, "vid") > 0
+      }
+      let videoSelected = reference.videoSelected
       var passText: String?
       var media: [String: String]?
       if reportsMedia && slow {
@@ -439,6 +584,7 @@ private final class PlaybackEOFGeneration: @unchecked Sendable {
             return (name, String(cString: buffer))
           })
       }
+      let beforeEvents = bili_mpv_video_stage_get(handle)
       var logs: [String] = []
       for _ in 0..<64 {
         var message = [CChar](repeating: 0, count: 2048)
@@ -448,6 +594,18 @@ private final class PlaybackEOFGeneration: @unchecked Sendable {
         if !line.hasPrefix("event:") { logs.append(line) }
       }
       let events = logs
+      // Publish the hook before any more synchronous client reads. The core
+      // can be waiting for the first VO presentation before it sends RESTART.
+      let afterEvents = bili_mpv_video_stage_get(handle)
+      if beforeEvents != afterEvents {
+        let startup = VideoStartup(afterEvents)
+        DispatchQueue.main.async { [weak self] in
+          guard let self, !self.closing, !self.terminalFailure, self.pending == nil,
+            self.generation == sampledGeneration
+          else { return }
+          self.videoStartup = startup
+        }
+      }
       var metrics: [String: Double]?
       if reportsMedia && slow {
         let properties = [
@@ -511,26 +669,12 @@ private final class PlaybackEOFGeneration: @unchecked Sendable {
         if let sampledPasses { self.passes = sampledPasses }
         // A live stream's "duration" grows every poll; publishing it re-rendered the page 10×/s.
         if self.tracksDuration, self.duration != duration { self.duration = duration }
-        let effectivePause = paused || self.browsingSuspended
-        if self.paused != effectivePause { self.paused = effectivePause }
-        // UI intent is published immediately by set(); OCR follows the confirmed engine edge.
-        if !idle, self.confirmedEnginePause != paused {
-          self.confirmedEnginePause = paused
-          if paused, self.liveTextEnabled, !idle, !self.browsingSuspended {
-            self.liveTextPauseAnalyses += 1
-            self.liveText.analyse(self)
-          } else {
-            self.liveTextResumeClears += 1
-            self.liveText.clear()
-          }
-        }
+        self.applyPauseSample(
+          paused, idle: idle, reachedEnd: reachedEnd, videoSelected: videoSelected)
         if speed.isFinite && speed > 0 && self.speed != speed && !self.isStale(speed, against: self.userSpeed) { self.speed = speed }
         if volume.isFinite && volume >= 0 && self.volume != volume && !self.isStale(volume, against: self.userVolume) { self.volume = volume }
         if self.chapters != chapters { self.chapters = chapters }
-        if self.buffering != waitingForCache { self.buffering = waitingForCache }
-        self.bufferedAhead = cacheKnown ? cacheAhead : 0
-        self.surface?.setPlaybackActive(!self.browsingSuspended && !paused && !idle)
-        self.sleepGuard.update(playing: !self.browsingSuspended && !paused && !idle && !reachedEnd)
+        self.applyBufferSample(waiting: waitingForCache, ahead: cacheKnown ? cacheAhead : nil)
         if let sampledHardware, self.hardware != sampledHardware { self.hardware = sampledHardware }
         // An error sampled before the newest loadfile belongs to the previous stream.
         if self.generation == sampledGeneration, self.pending == nil,
@@ -560,16 +704,88 @@ private final class PlaybackEOFGeneration: @unchecked Sendable {
     applyRuntime(previous: nil)
     PerformanceOptions.configureAudio(self)
   }
+  // Polls and setters submit to main from the same serial queue. All samples ahead
+  // of the latest setter arrive before its completion, even if the setter fails.
+  func beginPauseBarrier() -> @MainActor @Sendable (String?) -> Bool {
+    let revision = displayRevision, media = generation, handle = engine
+    pendingPauseRevision = revision
+    return { [weak self] failure in
+      guard let self, !self.closing, self.engine == handle, self.generation == media,
+        self.pendingPauseRevision == revision else { return false }
+      // Audio-only changes invalidate display callbacks, not the queued setter.
+      self.pendingPauseRevision = nil
+      if let failure { self.error = failure }
+      return true
+    }
+  }
+  // An initially paused load and a pause imposed by navigation have no playing edge to drain.
+  var awaitingPauseFrame: Bool {
+    confirmedEnginePause == false && paused && !playbackIntended && !browsingSuspended
+      && !audioOnly && !videoSmoothMotion && !closing && !terminalFailure && pending == nil
+  }
+  // File-local options can overwrite even a completed setter until on_load runs.
+  // Decide before reading: pumping events later in this tick may finish that load.
+  nonisolated static func samplePause(loading: Bool, read: () -> Bool?) -> Bool? {
+    loading ? nil : read()
+  }
+  func applyPauseSample(
+    _ paused: Bool?, idle: Bool, reachedEnd: Bool, videoSelected: Bool = true
+  ) {
+    guard let paused, pendingPauseRevision == nil, pending == nil, !closing, !terminalFailure else {
+      return
+    }
+    let effectivePause = paused || browsingSuspended
+    if self.paused != effectivePause { self.paused = effectivePause }
+    if !idle, confirmedEnginePause != paused {
+      if paused, !reachedEnd, awaitingPauseFrame { surface?.presentPauseFrame() }
+      confirmedEnginePause = paused
+      if paused, liveTextEnabled, !browsingSuspended {
+        liveTextPauseAnalyses += 1
+        liveText.analyse(self)
+      } else {
+        liveTextResumeClears += 1
+        liveText.clear()
+      }
+    }
+    surface?.setPlaybackActive(!effectivePause && !idle, videoNeeded: videoSelected && !reachedEnd)
+    sleepGuard.update(playing: !effectivePause && !idle && !reachedEnd)
+  }
+  /// Remember interruptions between the controller's one-second samples without publishing
+  /// cache changes to the UI or polling the engine a second time.
+  func applyBufferSample(waiting: Bool, ahead: Double?) {
+    let known = ahead.flatMap { $0.isFinite && $0 >= 0 ? $0 : nil }
+    if buffering, knownBufferedAhead == 0, !waiting || known != 0 { bufferWaitRevision &+= 1 }
+    knownBufferedAhead = known
+    if buffering != waiting { buffering = waiting }
+  }
+
+  struct RecoveryIdentity: Equatable {
+    let media: Int
+    let intent: Int
+  }
+  var recoveryIdentity: RecoveryIdentity? {
+    guard !closing, !terminalFailure else { return nil }
+    return RecoveryIdentity(media: generation, intent: displayRevision)
+  }
+
+  func advanceMediaGeneration() {
+    videoStartup = .idle
+    surface?.suspendOffscreen()
+    knownBufferedAhead = nil
+    generation += 1
+    pendingPauseRevision = nil
+    confirmedEnginePause = nil
+  }
   func load(video: URL, audio: URL?, start: Double = 0, paused: Bool = false) {
     let paused = paused || browsingSuspended
     if !browsingSuspended { playbackIntended = !paused; self.paused = paused }
     self.start()
     if let engine { bili_mpv_pause_intent(engine, paused ? 1 : 0) }
-    generation += 1
+    advanceMediaGeneration()
+    surface?.cancelCaptures()
     terminalFailure = false
     terminalFailureAt = nil
     resetPlaybackEnd()
-    confirmedEnginePause = nil
     chapters = []
     danmakuClock.reset()
     liveText.clear()
@@ -583,6 +799,8 @@ private final class PlaybackEOFGeneration: @unchecked Sendable {
       time = 0
       return
     }
+    // No confirmed playing sample owns an assertion while the next file opens.
+    sleepGuard.release()
     pending = (video, audio, start, paused)
     // A fresh engine starts with video on; carry 仅播放声音 into it.
     set("vid", audioOnly ? "no" : "auto")
@@ -597,6 +815,8 @@ private final class PlaybackEOFGeneration: @unchecked Sendable {
   func renderStarted() {
     guard let pending, let engine, !closing else { return }
     self.pending = nil
+    videoStartup = .opening
+    if pending.paused { surface?.setPlaybackActive(false) }
     let reference = EngineReference(engine)
     let loadGeneration = generation
     let eofGeneration = self.eofGeneration
@@ -605,15 +825,18 @@ private final class PlaybackEOFGeneration: @unchecked Sendable {
         reference.pointer, pending.video.absoluteString,
         pending.audio?.absoluteString, pending.start, pending.paused ? 1 : 0)
       eofGeneration.store(loadGeneration)
-      if result < 0 { DispatchQueue.main.async {
-        guard let self, self.generation == loadGeneration, !self.terminalFailure else { return }
-        self.error = "mpv loadfile failed: \(result)"
-      } }
+      if result < 0 {
+        DispatchQueue.main.async {
+          guard let self, self.generation == loadGeneration, !self.terminalFailure else { return }
+          self.videoStartup = .idle
+          self.error = "mpv loadfile failed: \(result)"
+        }
+      }
     }
   }
   /// Terminal recovery failure: cancel the pending load and stop mpv before showing retry UI.
   func failPlayback(_ message: String) {
-    generation += 1
+    advanceMediaGeneration()
     pending = nil
     terminalFailure = true
     terminalFailureAt = ProcessInfo.processInfo.systemUptime
@@ -624,6 +847,37 @@ private final class PlaybackEOFGeneration: @unchecked Sendable {
     sleepGuard.release()
   }
   func resetPlaybackEnd() { eofReached = false; eofArmed = false }
+  func diagnosticPlaybackBoundary() async -> PlaybackBoundary? {
+    guard PerformanceOptions.arguments.contains("--perf-fixture"),
+      PerformanceOptions.arguments.contains("--perf-play-local"),
+      let engine, external == nil, mediaIsolationVerified,
+      !closing, !terminalFailure, pending == nil
+    else { return nil }
+    let reference = EngineReference(engine)
+    let sampledGeneration = generation
+    let eofGeneration = self.eofGeneration
+    let sample: PlaybackBoundary? = await withCheckedContinuation { continuation in
+      queue.async {
+        let engine = reference.pointer
+        guard eofGeneration.value == sampledGeneration, bili_mpv_isolation_mask(engine) == 7 else {
+          continuation.resume(returning: nil)
+          return
+        }
+        func number(_ name: String) -> Double? {
+          var value = 0.0
+          return bili_mpv_number_checked(engine, name, &value) >= 0 ? value : nil
+        }
+        continuation.resume(
+          returning: PlaybackBoundary(
+            generation: sampledGeneration, time: number("time-pos"), vo: number("frame-drop-count"),
+            decoder: number("decoder-frame-drop-count")))
+      }
+    }
+    guard generation == sampledGeneration, self.engine == engine, external == nil,
+      mediaIsolationVerified, !closing, !terminalFailure, pending == nil
+    else { return nil }
+    return sample
+  }
   /// Network diagnostics read the engine even after terminal UI publication has stopped.
   /// Queue ordering puts this read after an already submitted stop command.
   func diagnosticNetworkEngineSample() async -> (idle: Bool?, time: Double?) {
@@ -667,13 +921,17 @@ private final class PlaybackEOFGeneration: @unchecked Sendable {
   }
   struct DiagnosticLoadSample {
     let held: Bool, loadedFiles: Int, paused: Bool, audioSelected: Bool, eof: Bool
+    let playbackReady: Bool
     let time: Double?, audioTime: Double?, audioOutput: String
   }
   func diagnosticLoadSample() async -> DiagnosticLoadSample? {
     guard PerformanceOptions.requested, PerformanceOptions.playsLocalMedia,
-      let engine, !closing else { return nil }
+      let engine, !closing
+    else { return nil }
     let reference = EngineReference(engine)
-    return await withCheckedContinuation { continuation in
+    let sampledGeneration = generation
+    let eofGeneration = self.eofGeneration
+    let sample: DiagnosticLoadSample = await withCheckedContinuation { continuation in
       queue.async {
         let engine = reference.pointer
         func number(_ name: String) -> Double? {
@@ -682,12 +940,22 @@ private final class PlaybackEOFGeneration: @unchecked Sendable {
         }
         var output = [CChar](repeating: 0, count: 64)
         _ = bili_mpv_string(engine, "current-ao", &output, output.count)
-        continuation.resume(returning: DiagnosticLoadSample(held: bili_mpv_load_held(engine) != 0,
-          loadedFiles: Int(bili_mpv_loaded_files(engine)), paused: bili_mpv_flag(engine, "pause") != 0,
-          audioSelected: (number("aid") ?? 0) > 0, eof: bili_mpv_flag(engine, "eof-reached") != 0, time: number("time-pos"),
-          audioTime: number("audio-pts"), audioOutput: DiagnosticAudioTuning.outputCategory(String(cString: output))))
+        continuation.resume(
+          returning: DiagnosticLoadSample(
+            held: bili_mpv_load_held(engine) != 0,
+            loadedFiles: Int(bili_mpv_loaded_files(engine)),
+            paused: bili_mpv_flag(engine, "pause") != 0,
+            audioSelected: (number("aid") ?? 0) > 0, eof: bili_mpv_flag(engine, "eof-reached") != 0,
+            playbackReady: bili_mpv_isolation_mask(engine) == 7
+              && eofGeneration.value == sampledGeneration
+              && bili_mpv_video_stage_get(engine) == BILI_VIDEO_READY,
+            time: number("time-pos"),
+            audioTime: number("audio-pts"),
+            audioOutput: DiagnosticAudioTuning.outputCategory(String(cString: output))))
       }
     }
+    guard generation == sampledGeneration, !closing, self.engine == engine else { return nil }
+    return sample
   }
   #if DEBUG
   func simulatePlaybackEnd() {
@@ -695,12 +963,31 @@ private final class PlaybackEOFGeneration: @unchecked Sendable {
     eofReached = true
   }
   #endif
+  nonisolated static func invalidatesCaptures(_ command: String?) -> Bool {
+    command == "stop" || command == "loadfile" || command == "seek"
+      || command == "frame-step" || command == "frame-back-step"
+  }
   func command(_ args: [String]) {
+    let replacesMedia = args.first == "stop" || args.first == "loadfile"
+    if replacesMedia {
+      advanceMediaGeneration()
+      pending = nil
+      displayRevision &+= 1
+    }
+    if Self.invalidatesCaptures(args.first) {
+      liveText.clear()
+      surface?.cancelCaptures()
+    }
     if args == ["cycle", "pause"] { togglePause(); return }
     if args.count >= 3, args[0] == "set", args[1] == "pause" { set("pause", args[2]); return }
     if let external, !closing { external.command(args); return }
+    if replacesMedia { sleepGuard.release() }
     guard let engine, !closing else { return }
     let reference = EngineReference(engine)
+    let completion = replacesMedia ? beginPauseBarrier() : nil
+    let commandGeneration = generation
+    let eofGeneration = self.eofGeneration
+    if args.first == "loadfile" { videoStartup = .opening }
     queue.async { [weak self] in
       let engine = reference.pointer
       let pointers = args.map { strdup($0) }
@@ -709,29 +996,83 @@ private final class PlaybackEOFGeneration: @unchecked Sendable {
       let result = arguments.withUnsafeMutableBufferPointer {
         bili_mpv_command(engine, $0.baseAddress)
       }
-      if result < 0 { DispatchQueue.main.async { self?.error = "mpv command failed: \(result)" } }
+      if let completion {
+        eofGeneration.store(commandGeneration)
+        let stage = VideoStartup(bili_mpv_video_stage_get(engine))
+        DispatchQueue.main.async {
+          if let self, self.generation == commandGeneration, !self.closing, !self.terminalFailure {
+            self.videoStartup = stage
+          }
+          _ = completion(result < 0 ? "mpv command failed: \(result)" : nil)
+        }
+      } else if result < 0 {
+        DispatchQueue.main.async { self?.error = "mpv command failed: \(result)" }
+      }
     }
   }
   func set(_ name: String, _ value: String) {
     if name == "pause" {
       if browsingSuspended && value != "yes" { return }
+      displayRevision &+= 1
+      if paused && value == "no" { surface?.cancelCaptures() }
       playbackIntended = value == "no"
       paused = value == "yes"
       // Publish before queueing the property: an already submitted loadfile may be
       // applying its older file-local options on the engine thread right now.
       if let engine { bili_mpv_pause_intent(engine, paused ? 1 : 0) }
       if var next = pending { next.paused = paused; pending = next }
-      if paused { surface?.setPlaybackActive(false); sleepGuard.release() }
-      else { liveText.clear() }
+      if paused {
+        surface?.setPlaybackActive(false, userPause: awaitingPauseFrame)
+        sleepGuard.release()
+      } else {
+        // A rapid re-pause can leave both consecutive polls on a paused frame.
+        // The first analysis was cleared, so the next confirmed pause needs a new one.
+        if confirmedEnginePause == true { confirmedEnginePause = nil }
+        liveText.clear()
+      }
     }
     if let external, !closing { external.set(name, value); return }
     guard let engine, !closing else { return }
     let reference = EngineReference(engine)
+    let completion = name == "pause" ? beginPauseBarrier() : nil
+    let resume = name == "pause" && value == "no" ? displayResumeCallback(for: reference) : nil
     queue.async { [weak self] in
       let engine = reference.pointer
       let result = bili_mpv_set(engine, name, value)
-      if result < 0 { DispatchQueue.main.async { self?.error = "mpv property \(name): \(result)" } }
+      if let completion {
+        let wake = result >= 0 && resume != nil && Self.isPlayingVideo(engine)
+        DispatchQueue.main.async {
+          guard completion(result < 0 ? "mpv property \(name): \(result)" : nil) else { return }
+          // Wake only the display. Sleep prevention and Live Text still follow the poll.
+          if wake { resume?() }
+        }
+      } else if result < 0 {
+        DispatchQueue.main.async { self?.error = "mpv property \(name): \(result)" }
+      }
     }
+  }
+  private func displayResumeCallback(for reference: EngineReference) -> (@MainActor @Sendable () -> Void)? {
+    guard let intent = displayResumeIntent, generation > 0, let surface, surface.renderReady else { return nil }
+    let media = generation
+    return { [weak self, weak surface] in
+      guard let self, let surface, self.surface === surface, surface.renderReady,
+        self.engine == reference.pointer, self.generation == media,
+        self.displayResumeIntent == intent else { return }
+      surface.setPlaybackActive(true)
+    }
+  }
+  private nonisolated static func isPlayingVideo(_ engine: OpaquePointer) -> Bool {
+    guard bili_mpv_load_inflight(engine) == 0 else { return false }
+    var time = 0.0
+    guard bili_mpv_number_checked(engine, "time-pos", &time) >= 0, time.isFinite,
+      bili_mpv_number(engine, "video-params/dw") > 0 else { return false }
+    // The flag bridge also returns zero for an unavailable property. Require an explicit no.
+    var buffer = [CChar](repeating: 0, count: 8)
+    for name in ["pause", "idle-active", "eof-reached", "paused-for-cache"] {
+      guard bili_mpv_string(engine, name, &buffer, buffer.count) >= 0,
+        strcmp(buffer, "no") == 0 else { return false }
+    }
+    return true
   }
   func verboseLogs() {
     guard let engine else { return }
@@ -872,10 +1213,10 @@ private final class PlaybackEOFGeneration: @unchecked Sendable {
     seekRequests.send(seconds)
     // A deliberate jump: danmaku follow it (backwards too) instead of waiting.
     danmakuClock.seek(to: seconds, now: CACurrentMediaTime())
-    // The frame changes: once the new one is decoded, analyse it if still paused.
-    if paused, liveTextEnabled { liveText.analyse(self, afterSeekFrom: time) } else { liveText.clear() }
     if let args = MpvRuntimePlan.seek(seconds, precise: runtimeSettings.text(.preciseSeek) != "no") {
       command(args)
+      // Start the new analysis after the command invalidates the previous one.
+      if paused, liveTextEnabled { liveText.analyse(self, afterSeekFrom: time) }
     }
   }
   func togglePause() {
@@ -885,6 +1226,10 @@ private final class PlaybackEOFGeneration: @unchecked Sendable {
   func shutdown() {
     guard !closing else { return }
     closing = true
+    // The surface may already be detached. Cancel the VO handoff before
+    // draining client work that can itself be blocked on that handoff.
+    if let engine { bili_mpv_retire(engine) }
+    pendingPauseRevision = nil
     sleepGuard.release()
     liveText.clear()
     // No callback points into UI. Stop both timers before freeing the render context.
@@ -896,13 +1241,14 @@ private final class PlaybackEOFGeneration: @unchecked Sendable {
     if let engine {
       // Drain queued commands for this player before handing the engine on.
       let reference = EngineReference(engine)
-      let inflight = queue.sync {
+      let poolable = queue.sync {
         bili_mpv_release_load(reference.pointer)
-        return bili_mpv_load_inflight(reference.pointer) != 0
+        return bili_mpv_can_pool(reference.pointer) != 0
       }
       // A pending hook must not be parked without its event consumer. Destroying
       // that client releases its hooks; completed engines retain normal pooling.
-      MpvEnginePool.shared.checkin(engine, signature: engineSignature, reusable: error == nil && !inflight)
+      MpvEnginePool.shared.checkin(
+        engine, signature: engineSignature, reusable: error == nil && poolable)
     }
     engine = nil
   }

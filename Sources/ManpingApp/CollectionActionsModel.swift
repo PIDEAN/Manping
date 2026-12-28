@@ -49,6 +49,11 @@ import SwiftUI
   private var pendingReadIdentity: AuthSnapshot?
   private var nextPage = 1
   private var nextFolderPage = 2
+  /// A repeated page is still manually pageable, including the overlap after deleting entries.
+  private var pageAdvanced = false
+  var canPrefetch: Bool {
+    pageAdvanced && hasMore && !isLoading && !isMutating && !isSelecting && playAllProgress == nil && error == nil
+  }
   private var active = false
 
   init(model: AppModel, page: Page) {
@@ -274,7 +279,7 @@ import SwiftUI
   func refresh() async {
     guard !isMutating else { return }
     cancel(); let revision = generation
-    isLoading = true; error = nil; actionError = nil
+    isLoading = true; error = nil; actionError = nil; pageAdvanced = false
     let task = Task { @MainActor [weak self] in
       guard let self else { return }
       do {
@@ -303,7 +308,8 @@ import SwiftUI
         loadedIdentity = authorized
         let batch = try await fetch(page: 1)
         try await check(revision, identity: authorized)
-        entries = deduplicated(batch.items); total = batch.total
+        entries = Self.additions(batch.items, to: []); total = batch.total
+        pageAdvanced = !entries.isEmpty
         hasMore = batch.hasMore && !batch.items.isEmpty; nextPage = 2
         loadedIdentity = authorized
         selectedIDs.formIntersection(Set(entries.map(\.id)))
@@ -336,22 +342,26 @@ import SwiftUI
     pendingReadIdentity = nil
     isLoading = false
     entries = []; selectedIDs = []; isSelecting = false; total = 0; error = nil; actionError = nil
-    nextPage = 1; hasMore = true
+    nextPage = 1; hasMore = true; pageAdvanced = false
     await loadNext()
   }
   func loadNext() async {
     guard !isLoading, !isMutating, hasMore, let expected = loadedIdentity else { return }
     let revision = generation; let pageNumber = nextPage
-    isLoading = true; error = nil
+    isLoading = true; error = nil; pageAdvanced = false
     let task = Task { @MainActor [weak self] in
       guard let self else { return }
       do {
         try await check(revision, identity: expected)
         let batch = try await fetch(page: pageNumber)
         try await check(revision, identity: expected)
-        entries = deduplicated(entries + batch.items); total = batch.total
+        let additions = Self.additions(batch.items, to: entries)
+        pageAdvanced = !additions.isEmpty
+        if pageAdvanced { entries.append(contentsOf: additions) }
+        total = batch.total
         hasMore = batch.hasMore && !batch.items.isEmpty; nextPage += 1
       } catch is CancellationError {
+        if generation == revision { self.error = "加载已中断，请重试。" }
       } catch { if generation == revision { self.error = message(error) } }
       if generation == revision { isLoading = false; readTask = nil }
     }
@@ -468,8 +478,9 @@ import SwiftUI
   private static func same(_ a: AuthSnapshot, _ b: AuthSnapshot) -> Bool {
     a.epoch == b.epoch && a.identityRevision == b.identityRevision
   }
-  private func deduplicated(_ incoming: [LibraryEntry]) -> [LibraryEntry] {
-    var known = Set<String>(); return incoming.filter { known.insert($0.id).inserted }
+  static func additions(_ incoming: [LibraryEntry], to entries: [LibraryEntry]) -> [LibraryEntry] {
+    var known = Set(entries.map(\.id))
+    return incoming.filter { known.insert($0.id).inserted }
   }
   private func aids(_ items: [LibraryEntry]) -> [Int64] {
     items.compactMap { if case .video(let video) = $0.destination { video.aid } else { nil } }

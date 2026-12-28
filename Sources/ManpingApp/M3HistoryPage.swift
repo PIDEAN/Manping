@@ -8,6 +8,7 @@ struct M3HistoryPage: View {
   @State private var tab: HistoryBusiness = .archive
   @State private var searchText = ""
   @State private var consumedScopeRequest: UUID?
+  @State private var narrow = false
   @State private var loadedIdentityVersion = 0
   @Environment(\.colorScheme) private var scheme
   @Environment(\.browsingPageActive) private var browsingPageActive
@@ -35,7 +36,7 @@ struct M3HistoryPage: View {
         PageStateView(title: history.keyword.isEmpty ? "历史记录是空的" : "没有找到匹配的记录",
           message: history.keyword.isEmpty ? "看过的视频会出现在这里。" : "换个关键词试试。", icon: "clock.arrow.circlepath")
       } else { results }
-    }
+    }.onGeometryChange(for: Bool.self) { $0.size.width < 760 } action: { narrow = $0 }
       .pageToolbar(title: "历史记录", subtitle: history.keyword.isEmpty ? nil : "搜索「\(history.keyword)」",
         refreshing: history.isLoading && !history.records.isEmpty, refresh: { Task { await history.refresh() } }) { headerControls }
       .task(id: "\(tab.rawValue):\(model.refreshToken)") {
@@ -44,10 +45,17 @@ struct M3HistoryPage: View {
           consumedScopeRequest != request.revision {
           consumedScopeRequest = request.revision; searchText = request.keyword
           await history.load(business: tab, keyword: request.keyword)
-        } else { await history.load(business: tab, keyword: "") }
+        } else if history.business == tab {
+          // The menu's ⌘R increments refreshToken. Keep the submitted query, just like the button.
+          await history.refresh()
+        } else {
+          searchText = ""
+          await history.load(business: tab)
+        }
       }
       .onChange(of: model.regionalSearchRequest?.revision) { _, _ in
-        guard let request = model.regionalSearchRequest, request.route == .history else { return }
+        guard let request = model.regionalSearchRequest, request.route == .history,
+          request.revision != consumedScopeRequest else { return }
         consumedScopeRequest = request.revision; searchText = request.keyword
         Task { await history.load(business: tab, keyword: request.keyword) }
       }
@@ -73,12 +81,23 @@ struct M3HistoryPage: View {
   }
   @ViewBuilder private var headerControls: some View {
     if history.keyword.isEmpty {
-      SegmentedTabs(options: HistoryBusiness.allCases.map { ($0, $0.title) }, selection: $tab)
+      if narrow {
+        Menu {
+          Picker("历史分类", selection: $tab) {
+            ForEach(HistoryBusiness.allCases, id: \.self) { Text($0.title).tag($0) }
+          }.pickerStyle(.inline).labelsHidden()
+        } label: { MenuLabel(title: tab.title) }
+          .appMenuStyle(toolbar: true).accessibilityLabel("历史分类：\(tab.title)")
+      } else {
+        SegmentedTabs(options: HistoryBusiness.allCases.map { ($0, $0.title) }, selection: $tab)
+      }
     } else {
       Button { searchText = ""; Task { await history.exitSearch() } } label: { Label("退出搜索", systemImage: "xmark") }
         .toolbarActionStyle()
     }
-    TextField("在历史记录中搜索", text: $searchText, prompt: Text("在历史记录中搜索")).labelsHidden().textFieldStyle(AppTextFieldStyle(height: Theme.toolbarControlHeight)).frame(width: 150)
+    TextField("在历史记录中搜索", text: $searchText, prompt: Text(narrow ? "搜索历史" : "在历史记录中搜索"))
+      .labelsHidden().textFieldStyle(AppTextFieldStyle(height: Theme.toolbarControlHeight))
+      .frame(width: narrow ? 120 : 150)
       .onSubmit { Task { await history.load(business: tab, keyword: searchText) } }
     if history.keyword.isEmpty {
       Button { history.requestClear() } label: { Label("清空", systemImage: "trash") }

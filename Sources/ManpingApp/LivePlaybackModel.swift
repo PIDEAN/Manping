@@ -333,7 +333,7 @@ import Foundation
     player.load(video: url, audio: nil)
     AppModel.configurePlayerPreferences(player)
     // A fresh stream restarts the media clock; start a new chat timeline with it.
-    player.timeline = DanmakuTimeline(comments: [])
+    player.replaceDanmaku(comments: [])
     loadedAt = Date(); lastClock = -1; stalledSince = nil; playedSinceLoad = false
     isLoading = false
     startWatchdog()

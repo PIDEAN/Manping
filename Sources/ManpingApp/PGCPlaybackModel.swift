@@ -73,7 +73,7 @@ import VideoToolbox
     onEpisodeChange?()
     requestedSelection = selection
     cancelRequests(); self.selection = selection
-    player.command(["stop"]); player.resetPlaybackEnd(); player.timeline = DanmakuTimeline(comments: [])
+    player.command(["stop"]); player.resetPlaybackEnd(); player.replaceDanmaku(comments: [])
     interactions.reset(episodeID: nil, seasonID: nil, aid: nil)
     details = nil; episode = nil; manifest = nil; selectedStream = nil; error = nil; isLoading = true
     let revision = generation
@@ -128,7 +128,7 @@ import VideoToolbox
     guard let details, let expected,
       (details.episodes + details.extras.flatMap(\.episodes)).contains(where: { $0.id == episode.id }) else { return }
     onEpisodeChange?()
-    cancelRequests(); player.command(["stop"]); player.resetPlaybackEnd(); player.timeline = DanmakuTimeline(comments: [])
+    cancelRequests(); player.command(["stop"]); player.resetPlaybackEnd(); player.replaceDanmaku(comments: [])
     self.selection = PGCSelection(seasonID: episode.seasonID, episodeID: episode.id)
     interactions.reset(episodeID: episode.id, seasonID: episode.seasonID, aid: episode.aid)
     self.episode = episode; manifest = nil; selectedStream = nil; error = nil; isLoading = true
@@ -190,7 +190,7 @@ import VideoToolbox
       do {
         let comments = try await service.comments(cid: cid, expectedIdentity: expected)
         try await check(revision, expected: expected)
-        player.timeline = DanmakuTimeline(comments: comments)
+        player.replaceDanmaku(comments: comments)
       } catch is CancellationError { throw CancellationError() } catch {
         try await check(revision, expected: expected)
         player.status = "没能加载弹幕：\(error.localizedDescription)"

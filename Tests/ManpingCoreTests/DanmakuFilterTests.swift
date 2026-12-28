@@ -13,6 +13,75 @@ final class DanmakuFilterTests: XCTestCase {
     XCTAssertTrue(matcher.allows(line("这段配乐真好听")))
   }
 
+  func testKeywordAutomatonAgreesWithLegacyUnicodeContains() {
+    let examples: [(String, String)] = [
+      ("前方高能", "前方"), ("AWSL!!", "awsl"), ("e\u{301}", "é"), ("é", "e\u{301}"),
+      ("e\u{301}", "e"), ("a\u{301}\u{327}", "á"), ("a\u{301}\u{327}", "a\u{327}\u{301}"),
+      ("x\u{301}", "\u{301}"), ("👩‍👩‍👧‍👧", "👩"), ("👍🏽", "👍"), ("🇺🇸🇯🇵", "🇯🇵"),
+      ("🇦🇧🇨", "🇧🇨"), ("🙂🙂", "🙂"), ("\r\n", "\r"), ("가", "가"), ("가", "ᄀ"),
+      ("İ", "i"), ("İ", "i\u{307}"), ("K", "K"), ("ΟΣ", "Σ"), ("", ""), ("", "a"), ("a", ""),
+    ]
+    for (text, keyword) in examples {
+      let expected = keyword.isEmpty || !text.lowercased().contains(keyword.lowercased())
+      XCTAssertEqual(DanmakuFilter(rules: [keyword]).compiled().allows(line(text)), expected,
+        "text=\(text.debugDescription), keyword=\(keyword.debugDescription)")
+    }
+    // A suffix reached by a failure link, and overlapping prefixes of other rules.
+    let matcher = DanmakuFilter(rules: ["he", "she", "hers", "his", "abcd", "bce"]).compiled()
+    for text in ["shers", "his", "abce", "ab", "b", "sher", "abcd", "axbc"] {
+      let expected = !["he", "she", "hers", "his", "abcd", "bce"].contains(where: text.contains)
+      XCTAssertEqual(matcher.allows(line(text)), expected, text)
+    }
+    XCTAssertTrue(DanmakuFilter(rules: ["🏽a"]).compiled().allows(line("👍🏽a")))
+    XCTAssertFalse(DanmakuFilter(rules: ["🏽a", "a"]).compiled().allows(line("👍🏽a")),
+      "invalid start of longer candidate must not mask a valid suffix")
+  }
+
+  func testKeywordAutomatonRandomizedAgainstLegacyContainsIncludingAccountRules() {
+    let alphabet = ["a", "B", "C", "é", "e\u{301}", "\u{301}", "哈", "你", "🙂", "👩", "👩‍👩‍👧‍👧",
+      "🏽", "👍", "🇺", "🇸", "🇯", "🇵", "\r", "\n", "İ", "Σ", "ᄀ", "ᅡ", "\u{200d}", " "]
+    var state: UInt64 = 0xD4A7_B17A
+    func random(_ limit: Int) -> Int {
+      state = state &* 6364136223846793005 &+ 1
+      return Int((state >> 32) % UInt64(limit))
+    }
+    func sample(_ maxLength: Int) -> String {
+      (0..<random(maxLength + 1)).map { _ in alphabet[random(alphabet.count)] }.joined()
+    }
+    for _ in 0..<80 {
+      let local = (0..<12).map { _ in sample(5) }
+      let account = (0..<8).map { _ in sample(5) }
+      var filter = DanmakuFilter(rules: local)
+      filter.account = DanmakuAccountShield(keywords: account)
+      let matcher = filter.compiled()
+      let legacy = (local + account).filter { !$0.isEmpty }.map { $0.lowercased() }
+      for _ in 0..<60 {
+        let text = sample(15)
+        let lowered = text.lowercased()
+        XCTAssertEqual(matcher.allows(line(text)), !legacy.contains(where: lowered.contains), text.debugDescription)
+      }
+    }
+  }
+
+  func testKeywordAutomatonFilters5000CommentsAgainst500RulesWithinBudget() {
+    let rules = (0..<500).map { "blocked-\($0)-suffix" }
+    let matcher = DanmakuFilter(rules: rules).compiled()
+    let comments = (0..<5_000).map { DanmakuComment(time: Double($0), text: "普通弹幕 ordinary line \($0) 🙂") }
+    var times: [Double] = []
+    for _ in 0..<3 {
+      let started = DispatchTime.now().uptimeNanoseconds
+      let allowed = comments.reduce(0) { $0 + (matcher.allows($1) ? 1 : 0) }
+      times.append(Double(DispatchTime.now().uptimeNanoseconds - started) / 1_000_000)
+      XCTAssertEqual(allowed, 5_000)
+    }
+    let elapsed = times.sorted()[1]
+    #if DEBUG
+      XCTAssertLessThan(elapsed, 500, "Keyword filtering took \(elapsed) ms")
+    #else
+      XCTAssertLessThan(elapsed, 50, "Keyword filtering took \(elapsed) ms")
+    #endif
+  }
+
   func testRegexRulesAndValidation() {
     let matcher = DanmakuFilter(rules: ["/^[0-9]+$/", "/哈{3,}/"]).compiled()
     XCTAssertFalse(matcher.allows(line("23333")))

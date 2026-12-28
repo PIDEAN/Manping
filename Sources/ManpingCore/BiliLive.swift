@@ -1,3 +1,4 @@
+import Compression
 import Foundation
 
 // Live room playback and chat. Request parameters follow BiliKernel 22fdf8ca (GPL-3.0):
@@ -258,9 +259,20 @@ public enum LiveChatPacket {
 
   public static let heartbeat = encode(.heartbeat, body: Data("[object Object]".utf8))
 
-  /// Splits a frame into packets, inflating compressed bodies.
+  private static let maxInflatedPacketBytes = 4 * 1024 * 1024
+  private static let maxInflatedFrameBytes = 8 * 1024 * 1024
+
+  /// Splits a frame into packets, inflating compressed bodies within a shared frame budget.
   public static func packets(_ frame: Data, depth: Int = 0) -> [(operation: UInt32, body: Data)] {
     var result: [(UInt32, Data)] = []
+    var remaining = maxInflatedFrameBytes
+    guard collectPackets(frame, depth: max(0, depth), remaining: &remaining, result: &result) else { return [] }
+    return result
+  }
+
+  /// Returns false on any inflation limit violation, including in a nested packet.
+  private static func collectPackets(_ frame: Data, depth: Int, remaining: inout Int,
+    result: inout [(UInt32, Data)]) -> Bool {
     var offset = frame.startIndex
     func read32(_ at: Int) -> UInt32 { frame[at..<at + 4].reduce(0) { $0 << 8 | UInt32($1) } }
     func read16(_ at: Int) -> UInt16 { frame[at..<at + 2].reduce(0) { $0 << 8 | UInt16($1) } }
@@ -269,20 +281,61 @@ public enum LiveChatPacket {
       guard total >= header, header >= 16, offset + total <= frame.endIndex else { break }
       let version = read16(offset + 6), operation = read32(offset + 8)
       let body = frame.subdata(in: (offset + header)..<(offset + total))
-      if version == 2, depth < 2, let inflated = inflate(body) {
-        result += packets(inflated, depth: depth + 1)
+      if version == 2, depth < 2 {
+        switch inflate(body, remaining: &remaining) {
+        case .inflated(let inner):
+          guard collectPackets(inner, depth: depth + 1, remaining: &remaining, result: &result) else { return false }
+        case .invalid:
+          result.append((operation, body))
+        case .limitExceeded:
+          return false
+        }
       } else {
         result.append((operation, body))
       }
       offset += total
     }
-    return result
+    return true
   }
 
-  /// zlib (RFC 1950) → raw deflate for Foundation's decompressor.
-  static func inflate(_ data: Data) -> Data? {
-    guard data.count > 6 else { return nil }
-    return try? (data.subdata(in: (data.startIndex + 2)..<(data.endIndex - 4)) as NSData).decompressed(using: .zlib) as Data
+  private enum Inflation {
+    case inflated(Data), invalid, limitExceeded
+  }
+
+  /// zlib (RFC 1950) → raw deflate for Apple's Compression framework. Read in fixed-size
+  /// chunks and charge every output byte against the same budget at every nesting level.
+  private static func inflate(_ data: Data, remaining: inout Int) -> Inflation {
+    guard data.count > 6 else { return .invalid }
+    return data.withUnsafeBytes { bytes in
+      guard let source = bytes.bindMemory(to: UInt8.self).baseAddress else { return .invalid }
+      let chunkSize = 64 * 1024
+      let destination = UnsafeMutablePointer<UInt8>.allocate(capacity: chunkSize)
+      defer { destination.deallocate() }
+      var stream = compression_stream(dst_ptr: destination, dst_size: 0,
+        src_ptr: source, src_size: 0, state: nil)
+      guard compression_stream_init(&stream, COMPRESSION_STREAM_DECODE, COMPRESSION_ZLIB) == COMPRESSION_STATUS_OK else {
+        return .invalid
+      }
+      defer { compression_stream_destroy(&stream) }
+      stream.src_ptr = source.advanced(by: 2)
+      stream.src_size = bytes.count - 6
+      var result = Data()
+      while true {
+        let allowed = min(maxInflatedPacketBytes - result.count, remaining)
+        // One extra byte distinguishes a stream ending exactly at the limit from an overflow.
+        let capacity = min(chunkSize, allowed + 1)
+        stream.dst_ptr = destination
+        stream.dst_size = capacity
+        let previousSourceSize = stream.src_size
+        let status = compression_stream_process(&stream, Int32(COMPRESSION_STREAM_FINALIZE.rawValue))
+        let produced = capacity - stream.dst_size
+        guard produced <= allowed else { return .limitExceeded }
+        remaining -= produced
+        result.append(destination, count: produced)
+        if status == COMPRESSION_STATUS_END { return .inflated(result) }
+        guard status == COMPRESSION_STATUS_OK, produced > 0 || stream.src_size < previousSourceSize else { return .invalid }
+      }
+    }
   }
 
   /// Events in a frame, and whether it carried an auth reply that was not `{"code":0}`. A

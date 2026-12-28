@@ -81,13 +81,22 @@ extension AIMaterialKind {
 }
 
 enum AIRelativeTime {
+  private static let clockFormatter = formatter("HH:mm")
+  private static let dateFormatter = formatter("M 月 d 日")
+
+  private static func formatter(_ format: String) -> DateFormatter {
+    let formatter = DateFormatter()
+    formatter.locale = Locale(identifier: "zh_CN")
+    formatter.timeZone = .autoupdatingCurrent
+    formatter.dateFormat = format
+    return formatter
+  }
+
   static func text(_ date: Date, now: Date = Date()) -> String {
     let seconds = now.timeIntervalSince(date)
     if seconds < 60 { return "刚刚" }
     if seconds < 3600 { return "\(Int(seconds / 60)) 分钟前" }
-    let formatter = DateFormatter()
-    formatter.locale = Locale(identifier: "zh_CN")
-    formatter.dateFormat = Calendar.current.isDate(date, inSameDayAs: now) ? "HH:mm" : "M 月 d 日"
+    let formatter = Calendar.current.isDate(date, inSameDayAs: now) ? clockFormatter : dateFormatter
     return formatter.string(from: date)
   }
 }
@@ -405,13 +414,16 @@ struct AIMarkdownView: View {
   let seek: ((Double) -> Void)?
   let duration: Double?
   var compact = false
+  var streaming = false
   @State private var parsing = AIMarkdownParseCache()
   @Environment(\.colorScheme) private var scheme
 
   var body: some View {
+    let blocks = parsing.blocks(text)
     VStack(alignment: .leading, spacing: compact ? 4 : 8) {
-      ForEach(Array(parsing.blocks(text).enumerated()), id: \.offset) { _, block in
-        view(block)
+      ForEach(Array(blocks.enumerated()), id: \.offset) { index, block in
+        // The last block is still growing; avoid retaining an inline cache entry per delta.
+        view(block, cacheable: !streaming || index < blocks.count - 1)
       }
     }
     .frame(maxWidth: .infinity, alignment: .leading)
@@ -424,19 +436,20 @@ struct AIMarkdownView: View {
     })
   }
 
-  @ViewBuilder private func view(_ block: AIMarkdownBlock) -> some View {
+  @ViewBuilder private func view(_ block: AIMarkdownBlock, cacheable: Bool) -> some View {
     switch block {
     case .heading(let level, let text):
-      inline(text).font(level <= 2 ? Theme.Font.headline : Theme.Font.caption.weight(.semibold)).padding(.top, compact ? 0 : 4)
+      inline(text, cacheable: cacheable).font(level <= 2 ? Theme.Font.headline : Theme.Font.caption.weight(.semibold)).padding(.top, compact ? 0 : 4)
     case .paragraph(let text):
-      inline(text).font(compact ? Theme.Font.caption : Theme.Font.body).lineSpacing(4).fixedSize(horizontal: false, vertical: true)
+      inline(text, cacheable: cacheable).font(compact ? Theme.Font.caption : Theme.Font.body).lineSpacing(4).fixedSize(horizontal: false, vertical: true)
     case .list(let items, let ordered):
       VStack(alignment: .leading, spacing: 4) {
         ForEach(Array(items.enumerated()), id: \.offset) { index, item in
           HStack(alignment: .firstTextBaseline, spacing: 6) {
             Text(ordered ? "\(index + 1)." : "•").font((compact ? Theme.Font.caption : Theme.Font.body).monospacedDigit())
               .foregroundStyle(Theme.tertiaryText(scheme))
-            inline(item.text).font(compact ? Theme.Font.caption : Theme.Font.body).lineSpacing(3).fixedSize(horizontal: false, vertical: true)
+            inline(item.text, cacheable: cacheable || index < items.count - 1)
+              .font(compact ? Theme.Font.caption : Theme.Font.body).lineSpacing(3).fixedSize(horizontal: false, vertical: true)
           }.padding(.leading, CGFloat(item.depth) * 14)
         }
       }
@@ -448,15 +461,15 @@ struct AIMarkdownView: View {
     case .quote(let text):
       HStack(alignment: .top, spacing: 8) {
         Capsule().fill(Theme.accent.opacity(0.5)).frame(width: 3)
-        inline(text).font(Theme.Font.caption).foregroundStyle(Theme.secondaryText(scheme)).fixedSize(horizontal: false, vertical: true)
+        inline(text, cacheable: cacheable).font(Theme.Font.caption).foregroundStyle(Theme.secondaryText(scheme)).fixedSize(horizontal: false, vertical: true)
       }
     case .table(let header, let rows):
       ScrollView(.horizontal, showsIndicators: false) {
         Grid(alignment: .leading, horizontalSpacing: 12, verticalSpacing: 6) {
-          GridRow { ForEach(Array(header.enumerated()), id: \.offset) { _, cell in inline(cell).font(Theme.Font.caption.weight(.semibold)) } }
+          GridRow { ForEach(Array(header.enumerated()), id: \.offset) { _, cell in inline(cell, cacheable: cacheable).font(Theme.Font.caption.weight(.semibold)) } }
           Divider()
           ForEach(Array(rows.enumerated()), id: \.offset) { _, row in
-            GridRow { ForEach(Array(row.enumerated()), id: \.offset) { _, cell in inline(cell).font(Theme.Font.caption) } }
+            GridRow { ForEach(Array(row.enumerated()), id: \.offset) { _, cell in inline(cell, cacheable: cacheable).font(Theme.Font.caption) } }
           }
         }.padding(10)
       }
@@ -466,7 +479,7 @@ struct AIMarkdownView: View {
     }
   }
 
-  private func inline(_ source: String) -> Text {
-    Text(parsing.inline(source, seekable: seek != nil, duration: duration))
+  private func inline(_ source: String, cacheable: Bool) -> Text {
+    Text(parsing.inline(source, seekable: seek != nil, duration: duration, cacheable: cacheable))
   }
 }

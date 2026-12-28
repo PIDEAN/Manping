@@ -165,6 +165,28 @@ private struct BrowsingLayerHarness: View {
     XCTAssertEqual(probe.loads, 2)
   }
 
+  func testLargeGridHoverIgnoresExpiredOverlapsAndKeepsNewestLiveCard() {
+    let grid = CardGridHover()
+    let cards = (0..<600).map { _ in CardHoverState() }
+    grid.contentMoved(to: .zero)
+    for (index, card) in cards.enumerated() {
+      grid.report(card, frame: CGRect(x: 0, y: index * 100, width: 100, height: 90))
+    }
+    let point = CGPoint(x: 10, y: 34810)
+    grid.pointer(.active(point))
+    XCTAssertTrue(cards[348].hovered)
+    let overlap = CGRect(x: 0, y: 34800, width: 100, height: 90)
+    grid.report(cards[3], frame: overlap)
+    grid.pointer(.active(point))
+    XCTAssertTrue(cards[3].hovered)
+    XCTAssertFalse(cards[348].hovered)
+    autoreleasepool { grid.report(CardHoverState(), frame: overlap) }
+    grid.pointer(.active(point))
+    XCTAssertTrue(cards[3].hovered)
+    grid.pointer(.ended)
+    XCTAssertFalse(cards[3].hovered)
+  }
+
   func testCoveringACardGridStopsItsHoverTracker() async throws {
     let state = BrowsingLayerState(), probe = BrowsingGridProbe()
     let host = host(BrowsingGridHarness(state: state, probe: probe))

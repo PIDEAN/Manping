@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Collect closed-player vmmap/leaks and optional allocation graphs; no sudo."""
 import argparse
+import math
 import os
 from pathlib import Path
 import re
@@ -12,6 +13,33 @@ import uuid
 from diagnostic_privacy import scrub, scrub_file
 
 ROOT = Path(__file__).resolve().parents[1]
+EXTENDED_IDLE_SECONDS = 95
+
+
+def extended_idle_released(contents, iterations, closed_seconds):
+    """Only the weak census after the collector's final ACK measures the extended idle."""
+    if closed_seconds is None or not math.isfinite(closed_seconds) or closed_seconds < EXTENDED_IDLE_SECONDS:
+        return False
+    events = [line for line in contents.splitlines()
+              if line.startswith(('PERF memory_stress IDLE ', 'PERF memory_stress END '))
+              or (line.startswith('PERF memory_stress ACK ') and 'phase=idle' in line)
+              or (line.startswith('PERF lifetime ') and 'phase=post_idle_ack' in line)]
+    if len(events) != 4:
+        return False
+    idle, ack, census, end = events
+    if (idle != f'PERF memory_stress IDLE iteration={iterations} wait_ack=idle.resume timeout_s=90 engine=closed'
+            or ack != f'PERF memory_stress ACK iteration={iterations} phase=idle engine=closed'
+            or end != f'PERF memory_stress END player_open_close={iterations} actual_engines={iterations}'):
+        return False
+    match = re.fullmatch(
+        rf'PERF lifetime iteration={iterations} retained_old_players=0 retained_surfaces=0 '
+        r'retained_video_layers=(\d+) current_engine=closed pool_reuses=\d+ '
+        rf'retained_layer_references=(\d+) first_retained_open=0 phase=post_idle_ack records={iterations}', census)
+    if not match:
+        return False
+    # Many records may refer to one parked layer. The pool never parks two engines.
+    layers, references = map(int, match.groups())
+    return layers == references == 0 or (layers == 1 and 1 <= references <= iterations)
 
 
 def main():
@@ -21,6 +49,8 @@ def main():
     parser.add_argument('--output', type=Path, default=ROOT / '.build/memory-300')
     parser.add_argument('--iterations', type=int, default=300)
     parser.add_argument('--stack-graphs', action='store_true', help='Save live allocation graphs and sorted heaps at cycles 25 and 150')
+    parser.add_argument('--observe-pool-expiry', action='store_true',
+                        help='Compare vmmap, RSS and leaks across the default 90 s engine pool expiry, without forcing a drain')
     args = parser.parse_args()
     if not 25 <= args.iterations <= 300 or args.iterations % 25:
         parser.error('--iterations must be a multiple of 25 between 25 and 300')
@@ -52,6 +82,8 @@ def main():
     acknowledgements_seen = []
     tools = []
     failed_tools = []
+    closed_at = None
+    extended_idle_seconds = None
     selector = selectors.DefaultSelector()
     selector.register(process.stdout, selectors.EVENT_READ)
 
@@ -89,13 +121,28 @@ def main():
         temporary.replace(acknowledgements / name)
         print(f'MEMORY resume={name}', flush=True)
 
+    def wait_closed_until(seconds):
+        remaining = closed_at + seconds - time.monotonic()
+        if remaining <= 0:
+            return
+        if time.monotonic() + remaining >= deadline:
+            raise RuntimeError('Insufficient time left for the idle memory observation')
+        try:
+            process.wait(timeout=remaining)
+        except subprocess.TimeoutExpired:
+            return
+        raise RuntimeError('Player exited during idle memory observation')
+
     def consume(line):
+        nonlocal closed_at, extended_idle_seconds
         if line.startswith('PERF '):
             print(line.rstrip(), flush=True)
         marker = re.search(r'PERF memory_stress MARK iteration=(\d+) wait_ack=(\S+) timeout_s=(\d+) engine=closed', line)
         if marker:
             iteration = int(marker.group(1))
             markers.append(iteration)
+            if args.observe_pool_expiry and iteration == args.iterations:
+                closed_at = time.monotonic()
             try:
                 inspect(['/usr/bin/vmmap', '-summary', str(process.pid)], f'vmmap-{iteration:03d}.txt', 8)
                 if iteration in graph_cycles:
@@ -109,14 +156,35 @@ def main():
                     else:
                         failed_tools.append(f'c{iteration}.memgraph missing or empty')
                         print(f'MEMORY graph=c{iteration}.memgraph status=missing_or_empty', flush=True)
+                # Split the observation across the existing 60 s checkpoint and 90 s idle ACK
+                # windows. Do not extend either watchdog or change the production pool lifetime.
+                if closed_at is not None:
+                    wait_closed_until(45)
             finally:
                 acknowledge(marker.group(2))
         else:
             idle = re.search(r'PERF memory_stress IDLE iteration=(\d+) wait_ack=(\S+) timeout_s=(\d+) engine=closed', line)
             if idle:
                 try:
+                    idle_deadline = time.monotonic() + int(idle.group(3))
+                    if args.observe_pool_expiry:
+                        inspect(['/bin/ps', '-p', str(process.pid), '-o', 'rss='], 'rss-idle-kib.txt', 3)
                     inspect(['/usr/bin/vmmap', '-summary', str(process.pid)], 'vmmap-idle.txt', 8)
                     inspect(['/usr/bin/leaks', '--readonlyContent', str(process.pid)], 'leaks-final.txt', 55, leaks=True)
+                    if args.observe_pool_expiry:
+                        if closed_at is None:
+                            raise RuntimeError('Missing last closed-player checkpoint')
+                        wait_closed_until(EXTENDED_IDLE_SECONDS)
+                        extended_idle_seconds = time.monotonic() - closed_at
+                        print(f'MEMORY closed_s={extended_idle_seconds:.2f} phase=extended_idle', flush=True)
+                        inspect(['/bin/ps', '-p', str(process.pid), '-o', 'rss='], 'rss-extended-idle-kib.txt', 3)
+                        inspect(['/usr/bin/vmmap', '-summary', str(process.pid)], 'vmmap-extended-idle.txt', 8)
+                        # Leave time for the App to observe the final ACK, even on a slow heap scan.
+                        remaining = min(idle_deadline, deadline) - time.monotonic() - 5
+                        if remaining <= 0:
+                            raise RuntimeError('Insufficient time for the last leaks snapshot')
+                        inspect(['/usr/bin/leaks', '--readonlyContent', str(process.pid)],
+                                'leaks-extended-idle.txt', min(25, remaining), leaks=True)
                 finally:
                     acknowledge(idle.group(2))
             acknowledged = re.search(r'PERF memory_stress ACK iteration=(\d+) phase=(\w+) engine=closed', line)
@@ -152,6 +220,8 @@ def main():
             raise RuntimeError(f'Incomplete {args.iterations}-cycle closed-state diagnostic; preserve raw logs')
         if failed_tools:
             raise RuntimeError('Memory tools failed: ' + ', '.join(failed_tools))
+        if args.observe_pool_expiry and not extended_idle_released(contents, args.iterations, extended_idle_seconds):
+            raise RuntimeError('Missing or invalid post-idle ACK lifetime or retained player/surface; inspect app.log')
         print(f'MEMORY complete cycles={args.iterations} vmmap_samples={len(markers)} '
               f'stack_graphs={len(graph_cycles)} elapsed_s={time.monotonic()-start:.1f}', flush=True)
     finally:

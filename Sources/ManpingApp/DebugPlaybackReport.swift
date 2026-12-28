@@ -11,12 +11,14 @@ import Foundation
 @MainActor enum DebugPlaybackReport {
   private static var timer: Timer?
   private static var samples: [[String: Any]] = []
+  private static var pauseActions: [[String: Any]] = []
   /// objectWillChange emissions since the last sample: each one re-renders every observing view.
   private static var appChanges = 0, playerChanges = 0, cdnChanges = 0
   private static var observations: [AnyCancellable] = []
 
   static func start(model: AppModel, path: String, seconds: Double, actions: String) {
     samples = []
+    pauseActions = []
     let started = Date()
     observations = [
       model.objectWillChange.sink { _ in appChanges += 1 },
@@ -27,7 +29,7 @@ import Foundation
       let parts = action.split(separator: ":", maxSplits: 1).map(String.init)
       guard parts.count == 2, let at = Double(parts[0]) else { continue }
       Timer.scheduledTimer(withTimeInterval: at, repeats: false) { _ in
-        MainActor.assumeIsolated { perform(parts[1], model: model) }
+        MainActor.assumeIsolated { perform(parts[1], model: model, started: started) }
       }
     }
     DanmakuMotionProbe.enable()
@@ -44,7 +46,8 @@ import Foundation
         samples.append(sample)
         if elapsed >= seconds {
           timer?.invalidate()
-          let report: [String: Any] = ["samples": samples, "final": samples.last ?? [:]]
+          var report: [String: Any] = ["samples": samples, "final": samples.last ?? [:]]
+          if DebugUIFixtures.enabled { report["pauseActions"] = pauseActions }
           if let data = try? JSONSerialization.data(withJSONObject: report, options: [.prettyPrinted, .sortedKeys]) {
             try? data.write(to: URL(fileURLWithPath: path))
           }
@@ -56,11 +59,27 @@ import Foundation
     }
   }
 
-  private static func perform(_ action: String, model: AppModel) {
+  /// Accessory apps cannot reliably enter a native Space. Exercise the immersive layout at
+  /// the display's real pixel size without activating the app or changing the user's Space.
+  static func showImmersiveFixture(model: AppModel) {
+    guard DebugUIFixtures.enabled, let window = (NSApp.delegate as? AppDelegate)?.window,
+      let screen = window.screen else { return }
+    (window as? PlayerHostWindow)?.usesUnconstrainedFixtureFrame = true
+    model.setWindowFullScreen(true, detached: false)
+    window.styleMask = [.borderless]
+    window.setFrame(screen.frame, display: true)
+  }
+
+  private static func perform(_ action: String, model: AppModel, started: Date) {
     let parts = action.split(separator: "=", maxSplits: 1).map(String.init)
     switch parts[0] {
     case "seek": if let value = parts.dropFirst().first.flatMap(Double.init) { model.player.seek(value) }
-    case "pause": model.player.togglePause()
+    case "pause":
+      let player = model.player
+      guard DebugUIFixtures.enabled else { player.togglePause(); return }
+      let t = Date().timeIntervalSince(started), before = player.paused
+      player.togglePause()
+      pauseActions.append(["t": t, "before": before, "after": player.paused])
     case "screenshot": model.takePlayerScreenshot()
     case "capture-frame":
       guard DebugUIFixtures.enabled,
@@ -69,12 +88,10 @@ import Foundation
       let output = URL(fileURLWithPath: ProcessInfo.processInfo.arguments[index + 1])
         .deletingPathExtension().appendingPathExtension("png")
       Task {
-        guard let image = await model.player.captureFrame(),
-          let data = NSBitmapImageRep(cgImage: image).representation(using: .png, properties: [:]) else {
-          print("Playback frame capture failed"); return
-        }
-        do { try data.write(to: output); print("Playback frame capture ready: \(image.width)x\(image.height)") }
-        catch { print("Playback frame capture write failed") }
+        guard let image = await model.player.captureFrame() else { print("Playback frame capture failed"); return }
+        if await PlaybackFrameWriter.shared.save(image, to: output, jpeg: false) {
+          print("Playback frame capture ready: \(image.width)x\(image.height)")
+        } else { print("Playback frame capture write failed") }
       }
     case "audio-only": model.player.setAudioOnly(parts.dropFirst().first != "0")
     case "quality":
@@ -107,15 +124,7 @@ import Foundation
     case "surround":
       guard DebugUIFixtures.enabled, let value = parts.dropFirst().first else { return }
       model.settingsModel.set(.fullscreenSurround, .text(value))
-    case "stage-fullscreen":
-      // Accessory apps cannot reliably enter a native Space. Exercise the same immersive
-      // layout at the panel's full pixel size without activating another user's Space.
-      guard DebugUIFixtures.enabled, let window = (NSApp.delegate as? AppDelegate)?.window,
-        let screen = window.screen else { return }
-      (window as? PlayerHostWindow)?.holdsFrame = true
-      model.setWindowFullScreen(true, detached: false)
-      window.styleMask = [.borderless]
-      window.setFrame(screen.frame, display: true)
+    case "stage-fullscreen": showImmersiveFixture(model: model)
     case "fullscreen":
       // As the menu item: the player when something plays, otherwise the main window.
       if model.hasPlayback { model.togglePlayerFullScreen() }
@@ -124,7 +133,7 @@ import Foundation
     case "danmaku-sample":
       let start = model.player.time
       model.player.commentsEnabled = true
-      model.player.timeline = DanmakuTimeline(comments: (0..<600).map { index in
+      model.player.replaceDanmaku(comments: (0..<600).map { index in
         let mode = index % 10 == 0 ? 5 : index % 10 == 5 ? 4 : 1
         return DanmakuComment(time: start + Double(index) * 0.12, mode: mode,
           color: [0xffffff, 0xfee440, 0x7bdff2][index % 3], text: "全屏转场弹幕样本 \(index) · 字号应保持一致")

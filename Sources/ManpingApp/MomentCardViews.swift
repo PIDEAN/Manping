@@ -68,7 +68,7 @@ private struct MomentAuthor: View {
   var body: some View {
     HStack(spacing: 12) {
       Button { if let mid = item.author?.mid, mid > 0 { model.openOverlay(.userSpace(mid)) } } label: {
-        CachedImage(url: item.author?.avatar).frame(width: 36, height: 36).clipShape(Circle())
+        Thumbnail(url: item.author?.avatar, width: 36, height: 36).clipShape(Circle())
       }.buttonStyle(.plain).disabled((item.author?.mid ?? 0) <= 0)
       VStack(alignment: .leading, spacing: 2) {
         Button { if let mid = item.author?.mid, mid > 0 { model.openOverlay(.userSpace(mid)) } } label: {
@@ -149,7 +149,7 @@ private struct MomentContent: View {
       guard let media = MomentMedia.find(content) else { return AnyView(EmptyView()) }
       return AnyView(Button { media.open(model: model) } label: {
         HStack(spacing: 12) {
-          CachedImage(url: media.cover).frame(width: 160, height: 90).clipped()
+          Thumbnail(url: media.cover, width: 160, height: 90).clipped()
             .clipShape(RoundedRectangle(cornerRadius: Theme.Radius.sm, style: .continuous))
           Text(media.title).font(Theme.Font.body).lineLimit(3).frame(maxWidth: .infinity, alignment: .leading)
           Image(systemName: "play.circle").font(.system(size: 22)).foregroundStyle(Theme.secondaryText(scheme))
@@ -162,7 +162,7 @@ private struct MomentContent: View {
       } label: {
         HStack(spacing: 12) {
           if let image = article.covers.first {
-            CachedImage(url: image).frame(width: 120, height: 76).clipped()
+            Thumbnail(url: image, width: 120, height: 76).clipped()
               .clipShape(RoundedRectangle(cornerRadius: Theme.Radius.sm, style: .continuous))
           }
           VStack(alignment: .leading, spacing: 6) {

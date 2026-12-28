@@ -3,9 +3,11 @@ import argparse
 import json
 import os
 from pathlib import Path
+import plistlib
 import subprocess
 
 from bundle import ROOT, links, run, sha256, system
+from macos_target import EXECUTABLE_RPATH, LIBRARY_RPATH, MACOS_TARGET, require_compatible, version_tuple
 
 
 # Names of the pre-rename product; none may appear in any Info.plist inside the app.
@@ -31,6 +33,9 @@ def main():
     args = parser.parse_args()
     args.work_dir.mkdir(parents=True, exist_ok=True)
     app = args.app.resolve()
+    info = plistlib.loads((app / 'Contents/Info.plist').read_bytes())
+    if version_tuple(info.get('LSMinimumSystemVersion')) != version_tuple(MACOS_TARGET):
+        raise RuntimeError('Unexpected LSMinimumSystemVersion in bundled app')
     manifest = json.loads((app.parent / 'BundleManifest.json').read_text())
     actual = {str(p.relative_to(app)) for p in (app / 'Contents/Frameworks').glob('*.dylib')}
     actual.update(['Contents/MacOS/Manping', 'Contents/MacOS/ffmpeg'])
@@ -44,11 +49,12 @@ def main():
         assert links(binary) == item['dependencies']
         for dep in item['dependencies']:
             assert system(dep) or (dep.startswith('@rpath/') and (app / 'Contents/Frameworks' / dep[7:]).exists()), dep
-        assert '/opt/homebrew' not in run('otool', '-l', str(binary), capture=True)
+        required = LIBRARY_RPATH if binary.parent == app / 'Contents/Frameworks' else EXECUTABLE_RPATH
+        require_compatible(binary, required_rpath=required)
     run('codesign', '--verify', '--deep', '--strict', str(app))
     check_identity(app)
     if args.static_only:
-        print('PASS: 46 final signed hashes, arm64 architecture, dependency closure, no Homebrew RPATH and strict signature')
+        print(f'PASS: 46 final signed hashes, arm64, macOS {MACOS_TARGET} compatibility, dependency closure, RPATH and signature')
         return
     env = dict(os.environ, PATH='/usr/bin:/bin:/usr/sbin:/sbin', DYLD_PRINT_LIBRARIES='1')
     env.pop('MANPING_MPV_LIBRARY', None)

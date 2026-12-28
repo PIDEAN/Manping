@@ -40,6 +40,26 @@ final class AIMarkdownTests: XCTestCase {
     XCTAssertEqual(cache.commentParses, 3)
   }
 
+  @MainActor func testGrowingTailDoesNotEvictStableInlineEntries() {
+    let cache = AIMarkdownParseCache(maximumBytes: 4096, maximumEntries: 2)
+    let stable = "**Stable** 00:10"
+    let expected = cache.inline(stable, seekable: true, duration: 30)
+    for index in 0..<100 {
+      XCTAssertEqual(cache.inline(stable, seekable: true, duration: 30), expected)
+      let tail = "Growing \(index)"
+      let rendered = cache.inline(tail, seekable: false, duration: nil, cacheable: false)
+      XCTAssertEqual(String(rendered.characters), tail)
+    }
+    XCTAssertEqual(cache.inlineEntryCount, 1)
+    XCTAssertEqual(cache.inlineParses, 101)
+    // Once the tail becomes stable it may be inserted and reused normally.
+    _ = cache.inline("Growing 99", seekable: false, duration: nil)
+    let parses = cache.inlineParses
+    _ = cache.inline("Growing 99", seekable: false, duration: nil)
+    XCTAssertEqual(cache.inlineEntryCount, 2)
+    XCTAssertEqual(cache.inlineParses, parses)
+  }
+
   @MainActor func testCacheBoundsStreamingAndOversizedText() {
     let cache = AIMarkdownParseCache(maximumBytes: 64, maximumEntries: 2)
     for index in 0..<100 { _ = cache.inline("delta \(index)", seekable: false, duration: nil) }

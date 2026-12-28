@@ -1,4 +1,5 @@
 import Foundation
+import CoreFoundation
 
 public struct QRLogin: Sendable {
   public let url: URL
@@ -21,7 +22,14 @@ public actor BiliService {
   private let localID: String
   private var jar = BiliCookieJar()
   private var appToken: AppToken?
-  private var keys: (String, String)?
+  private struct WBIKeys: Sendable {
+    let image: String
+    let sub: String
+    let generation: UInt64
+  }
+  private var keys: WBIKeys?
+  private var keysGeneration: UInt64 = 0
+  private var keysRefresh: (id: UUID, task: Task<Void, Error>)?
   /// When `keys` were fetched; Bilibili rotates the WBI keys daily, so they expire after
   /// `wbiKeyLifetime` and are fetched again before the next signed request.
   private var keysFetchedAt: Date?
@@ -35,6 +43,7 @@ public actor BiliService {
   private var identityRevision: UInt64 = 0
   private var requests: [UUID: Task<AuthHTTPResponse, Error>] = [:]
   #if DEBUG
+  private(set) var wbiRefreshWaitersForTesting = 0
   private var transportDispatchBarrierForTesting: (@Sendable (URLRequest) async -> Void)?
   func setTransportDispatchBarrierForTesting(_ barrier: (@Sendable (URLRequest) async -> Void)?) {
     transportDispatchBarrierForTesting = barrier
@@ -43,6 +52,9 @@ public actor BiliService {
   private var rpcRequests: [UUID: @Sendable () -> Void] = [:]
   private var identityObservers: [UUID: AsyncStream<AuthIdentityEvent>.Continuation] = [:]
   private var refreshTask: AuthRefreshFlight?
+  // An expired token is never returned, but a transient failure must not force re-login.
+  private var refreshFailure: (at: Date, error: Error)?
+  static let refreshFailureCooldown: TimeInterval = 5
   private var tvCodes: Set<String> = []
   /// /x/player/wbi/v2 results shared by subtitle playback and AI, per media and identity.
   var playerMetadataCache = PlayerMetadataCache()
@@ -62,7 +74,8 @@ public actor BiliService {
   private func invalidateIdentity() {
     identityRevision &+= 1
     appToken = nil
-    keys = nil
+    resetWBIKeys()
+    refreshFailure = nil
     for task in requests.values { task.cancel() }
     requests.removeAll()
     for cancel in rpcRequests.values { cancel() }
@@ -124,7 +137,7 @@ public actor BiliService {
     guard token == authEpoch else { return false }
     var replacement = BiliCookieJar()
     replacement.merge(cookies, now: now())
-    try persistIdentity(replacement, token: nil, replacingIdentity: true)
+    try persistIdentity(replacement, token: nil)
     return true
   }
   public func logout() throws {
@@ -223,11 +236,10 @@ public actor BiliService {
     jar.cookies.filter { $0.name == "DedeUserID" }.allSatisfy { Int64($0.value) == token.mid }
   }
   private func persistIdentity(
-    _ replacement: BiliCookieJar, token: AppToken?, replacingIdentity: Bool,
-    publishingIdentity: Bool = true
+    _ replacement: BiliCookieJar, token: AppToken?
   ) throws {
-    defer { if publishingIdentity { publishIdentity() } }
-    if replacingIdentity { invalidateIdentity() }
+    defer { publishIdentity() }
+    invalidateIdentity()
     appToken = nil
     // Do not write a new Cookie identity unless the old Token was reliably removed.
     try credentials.saveToken(nil)
@@ -378,40 +390,38 @@ public actor BiliService {
   public func json(_ path: String, params: [String: String] = [:], signed: Bool = false)
     async throws -> [String: Any]
   {
-    do {
-      return try await envelope(path, params: params, signed: signed)
-    } catch BiliError.api(let code, _) where signed && (code == -403 || code == -352) {
-      // A signature made with keys rotated since they were fetched: fetch them again and retry once.
-      keys = nil
-      return try await envelope(path, params: params, signed: signed)
-    }
-  }
-  private func envelope(_ path: String, params: [String: String], signed: Bool) async throws -> [String: Any] {
     let epoch = authEpoch
     let revision = identityRevision
-    var parts = URLComponents(
-      string: path.hasPrefix("https:") ? path : "https://api.bilibili.com" + path)!
-    if signed {
-      if wbiKeysStale { try await refreshKeys() }
+    for attempt in 0...1 {
+      var parts = URLComponents(
+        string: path.hasPrefix("https:") ? path : "https://api.bilibili.com" + path)!
+      var generation: UInt64?
+      if signed {
+        let keys = try await currentWBIKeys()
+        try checkIdentity(revision, epoch: epoch)
+        generation = keys.generation
+        parts.percentEncodedQuery = try WBI.sign(params, imageKey: keys.image, subKey: keys.sub)
+      } else {
+        parts.queryItems = params.map { URLQueryItem(name: $0.key, value: $0.value) }
+      }
+      let body = try await identityBoundData(parts.url!, epoch: epoch, revision: revision)
       try checkIdentity(revision, epoch: epoch)
-      guard let keys else { throw BiliError.invalidResponse("Missing WBI keys") }
-      parts.percentEncodedQuery = try WBI.sign(params, imageKey: keys.0, subKey: keys.1)
-    } else {
-      parts.queryItems = params.map { URLQueryItem(name: $0.key, value: $0.value) }
+      guard let json = try JSONSerialization.jsonObject(with: body) as? [String: Any] else {
+        throw BiliError.invalidResponse("Invalid JSON envelope")
+      }
+      let code = json["code"] as? Int ?? -1
+      if let generation, attempt == 0, code == -403 || code == -352 {
+        // A late rejection must not discard keys already replaced by another request.
+        invalidateWBIKeys(generation: generation)
+        continue
+      }
+      guard code == 0 else { throw BiliError.api(code, "请求失败") }
+      guard let payload = json["data"] as? [String: Any] else {
+        throw BiliError.invalidResponse("Missing data object")
+      }
+      return payload
     }
-    let body = try await data(parts.url!)
-    try checkIdentity(revision, epoch: epoch)
-    guard let json = try JSONSerialization.jsonObject(with: body) as? [String: Any] else {
-      throw BiliError.invalidResponse("Invalid JSON envelope")
-    }
-    let code = json["code"] as? Int ?? -1
-    guard code == 0 else {
-      throw BiliError.api(code, "请求失败")
-    }
-    guard let payload = json["data"] as? [String: Any] else {
-      throw BiliError.invalidResponse("Missing data object")
-    }
-    return payload
+    throw BiliError.invalidResponse("Missing JSON envelope")
   }
   /// The signed-in account for data ownership: the App token's mid, else the web login's
   /// DedeUserID while a SESSDATA cookie exists. nil when nobody is signed in.
@@ -422,27 +432,86 @@ public actor BiliService {
   }
   /// WBI-signed GET returning the raw body, so callers can interpret non-zero envelope codes.
   func wbiSignedBody(_ path: String, params: [String: String], expectedIdentity: AuthSnapshot) async throws -> Data {
-    let body = try await signedBody(path, params: params, expectedIdentity: expectedIdentity)
+    let (body, generation) = try await signedBody(path, params: params, expectedIdentity: expectedIdentity)
     // A signature made with rotated keys: fetch them again and retry once, as `json` does.
     guard let root = try? JSONSerialization.jsonObject(with: body) as? [String: Any],
       let code = root["code"] as? Int, code == -403 || code == -352 else { return body }
-    keys = nil
-    return try await signedBody(path, params: params, expectedIdentity: expectedIdentity)
+    try checkRESTIdentity(expectedIdentity)
+    invalidateWBIKeys(generation: generation)
+    return try await signedBody(path, params: params, expectedIdentity: expectedIdentity).0
   }
-  private func signedBody(_ path: String, params: [String: String], expectedIdentity: AuthSnapshot) async throws -> Data {
+  private func signedBody(_ path: String, params: [String: String], expectedIdentity: AuthSnapshot) async throws -> (Data, UInt64) {
     try checkRESTIdentity(expectedIdentity)
-    if wbiKeysStale { try await refreshKeys() }
+    let keys = try await currentWBIKeys()
     try checkRESTIdentity(expectedIdentity)
-    guard let keys else { throw BiliError.invalidResponse("Missing WBI keys") }
     var parts = URLComponents(string: "https://api.bilibili.com" + path)!
-    parts.percentEncodedQuery = try WBI.sign(params, imageKey: keys.0, subKey: keys.1)
-    let body = try await data(parts.url!)
+    parts.percentEncodedQuery = try WBI.sign(params, imageKey: keys.image, subKey: keys.sub)
+    let body = try await identityBoundData(parts.url!, epoch: expectedIdentity.epoch, revision: expectedIdentity.identityRevision)
     try checkRESTIdentity(expectedIdentity)
-    return body
+    return (body, keys.generation)
+  }
+  private func resetWBIKeys() {
+    keys = nil
+    keysFetchedAt = nil
+    keysRefresh?.task.cancel()
+    keysRefresh = nil
+  }
+  private func invalidateWBIKeys(generation: UInt64) {
+    guard keys?.generation == generation else { return }
+    keys = nil
+    keysFetchedAt = nil
+  }
+  private func currentWBIKeys() async throws -> WBIKeys {
+    let epoch = authEpoch
+    let revision = identityRevision
+    // Another request may invalidate the fetched keys before this waiter resumes.
+    // Recheck the cache after every suspension rather than returning missing/stale keys.
+    while wbiKeysStale {
+      try await refreshKeys()
+      try checkIdentity(revision, epoch: epoch)
+    }
+    guard let keys else { throw BiliError.invalidResponse("Missing WBI keys") }
+    return keys
   }
   public func refreshKeys() async throws {
+    try Task.checkCancellation()
+    let epoch = authEpoch
+    let revision = identityRevision
+    // Register before suspending. Each waiter observes the same flight; cancelling one
+    // waiter does not cancel the refresh required by another.
+    let task: Task<Void, Error>
+    if let running = keysRefresh {
+      task = running.task
+    } else {
+      let id = UUID()
+      task = Task { try await self.fetchWBIKeys(id: id, epoch: epoch, revision: revision) }
+      keysRefresh = (id, task)
+    }
+    #if DEBUG
+    wbiRefreshWaitersForTesting += 1
+    defer { wbiRefreshWaitersForTesting -= 1 }
+    #endif
+    do {
+      try await task.value
+      try checkIdentity(revision, epoch: epoch)
+    } catch {
+      try checkIdentity(revision, epoch: epoch)
+      throw error
+    }
+  }
+  private func identityBoundData(_ url: URL, epoch: UInt64, revision: UInt64) async throws -> Data {
+    if url.host == "api.bilibili.com" || url.host == "api.live.bilibili.com" { await ensureDeviceCookies() }
+    try checkIdentity(revision, epoch: epoch)
+    let body = try await send(request(url), epoch: epoch).body
+    try checkIdentity(revision, epoch: epoch)
+    return body
+  }
+  private func fetchWBIKeys(id: UUID, epoch: UInt64, revision: UInt64) async throws {
+    // Only this flight may clear its registration; identity invalidation may have replaced it.
+    defer { if keysRefresh?.id == id { keysRefresh = nil } }
+    try checkIdentity(revision, epoch: epoch)
     // Anonymous nav returns -101 but still supplies wbi_img.
-    let body = try await data(URL(string: "https://api.bilibili.com/x/web-interface/nav")!)
+    let body = try await identityBoundData(URL(string: "https://api.bilibili.com/x/web-interface/nav")!, epoch: epoch, revision: revision)
     guard let root = try JSONSerialization.jsonObject(with: body) as? [String: Any],
       let payload = root["data"] as? [String: Any], let wbi = payload["wbi_img"] as? [String: Any],
       let image = wbi["img_url"] as? String, let sub = wbi["sub_url"] as? String,
@@ -451,7 +520,9 @@ public actor BiliService {
     let first = imageURL.deletingPathExtension().lastPathComponent
     let second = subURL.deletingPathExtension().lastPathComponent
     _ = try WBI.mixinKey(imageKey: first, subKey: second)
-    keys = (first, second)
+    try checkIdentity(revision, epoch: epoch)
+    keysGeneration &+= 1
+    keys = WBIKeys(image: first, sub: second, generation: keysGeneration)
     keysFetchedAt = now()
   }
   public func popular(page: Int = 1) async throws -> [Video] {
@@ -559,10 +630,9 @@ public actor BiliService {
     try checkRESTIdentity(expectedIdentity)
     var target = URLComponents(url: route.url, resolvingAgainstBaseURL: false)!
     if route.signedQuery {
-      if wbiKeysStale { try await refreshKeys() }
+      let keys = try await currentWBIKeys()
       try checkRESTIdentity(expectedIdentity)
-      guard let keys else { throw BiliError.invalidResponse("Missing WBI keys") }
-      target.percentEncodedQuery = try WBI.sign(query, imageKey: keys.0, subKey: keys.1, timestamp: Int(now().timeIntervalSince1970))
+      target.percentEncodedQuery = try WBI.sign(query, imageKey: keys.image, subKey: keys.sub, timestamp: Int(now().timeIntervalSince1970))
     } else { target.queryItems = query.keys.sorted().map { URLQueryItem(name: $0, value: query[$0]) } }
     var outgoing = request(target.url!)
     outgoing.httpMethod = route.method
@@ -743,9 +813,8 @@ public actor BiliService {
         expectedIdentity.token?.mid == token.mid else { throw CancellationError() }
 
     }
-    if wbiKeysStale { try await refreshKeys() }
+    let keys = try await currentWBIKeys()
     try checkRESTIdentity(expectedIdentity)
-    guard let keys else { throw BiliError.invalidResponse("Missing WBI keys") }
     let cookies = jar.matching(target, now: now())
     guard cookies.contains(where: { $0.name == "SESSDATA" && !$0.value.isEmpty }) else {
       throw BiliError.dependency("私信需要有效的网页登录信息，请重新登录。")
@@ -765,7 +834,7 @@ public actor BiliService {
     values["wts"] = String(seconds)
     // Exact SDK GenerateRID signs raw values, preserving message punctuation in the form body.
     let query = values.map { "\($0.key)=\($0.value)" }.sorted().joined(separator: "&")
-    values["w_rid"] = WBI.md5(query + (try WBI.mixinKey(imageKey: keys.0, subKey: keys.1)))
+    values["w_rid"] = WBI.md5(query + (try WBI.mixinKey(imageKey: keys.image, subKey: keys.sub)))
     let form = AppForm.encoded(values)
     var components = URLComponents(url: target, resolvingAgainstBaseURL: false)!
     if !route.isPOST { components.percentEncodedQuery = String(decoding: form, as: UTF8.self) }
@@ -828,9 +897,10 @@ public actor BiliService {
     if let expectedIdentity { try checkRESTIdentity(expectedIdentity) }
     return try DanmakuParser.parse(body)
   }
+  private struct RefreshBusinessRejection: Error { let code: Int }
   private func appPost(
     _ path: String, fields: [String: String], epoch: UInt64,
-    accessKey: String? = nil, useCookies: Bool = false
+    accessKey: String? = nil, useCookies: Bool = false, distinguishBusinessRejection: Bool = false
   ) async throws -> [String: Any] {
     var request = request(URL(string: "https://passport.bilibili.com" + path)!)
     request.httpMethod = "POST"
@@ -841,7 +911,9 @@ public actor BiliService {
     do {
       response = try await send(
         request, epoch: epoch, useCookies: useCookies, receiveCookies: false)
-    } catch is CancellationError { throw CancellationError() } catch BiliError.http(let status) {
+    } catch is CancellationError { throw CancellationError() } catch let error as URLError where error.code == .cancelled {
+      throw CancellationError()
+    } catch BiliError.http(let status) {
       try checkEpoch(epoch)
       throw AuthFailure.rejected(status)
     } catch {
@@ -849,9 +921,13 @@ public actor BiliService {
       throw AuthFailure.transport
     }
     guard let root = try? JSONSerialization.jsonObject(with: response.body) as? [String: Any],
-      let code = root["code"] as? Int
+      let rawCode = root["code"] as? NSNumber, CFGetTypeID(rawCode) != CFBooleanGetTypeID(),
+      let code = rawCode as? Int
     else { throw AuthFailure.invalidResponse }
-    guard code == 0 else { throw AuthFailure.rejected(code) }
+    guard code == 0 else {
+      if distinguishBusinessRejection { throw RefreshBusinessRejection(code: code) }
+      throw AuthFailure.rejected(code)
+    }
     return root["data"] as? [String: Any] ?? [:]
   }
   private func createTVQR(epoch: UInt64) async throws -> QRLogin {
@@ -898,7 +974,7 @@ public actor BiliService {
       case 0:
         var replacement = BiliCookieJar()
         replacement.receive(response.response, now: now())
-        try persistIdentity(replacement, token: nil, replacingIdentity: true)
+        try persistIdentity(replacement, token: nil)
         return .success
       default: throw AuthFailure.invalidResponse
       }
@@ -983,15 +1059,27 @@ public actor BiliService {
       }
       throw AuthFailure.invalidResponse
     }
-    try persistIdentity(
-      replacement, token: token, replacingIdentity: refreshing == nil,
-      publishingIdentity: refreshing == nil)
+    if refreshing != nil {
+      // The validated replacement belongs to the same account. Do not clear the old
+      // token first: a persistence failure must not turn a refresh into a logout.
+      try credentials.save(replacement.cookies)
+      try credentials.saveToken(token)
+      jar = replacement
+      appToken = token
+    } else {
+      try persistIdentity(replacement, token: token)
+    }
     return token
   }
   public func ensureAppToken() async throws -> AppToken {
     try Task.checkCancellation()
     guard let current = appToken, current.isComplete else { throw AuthFailure.needsLogin }
     if current.expiresAt > Int64(now().timeIntervalSince1970) { return current }
+    if let failure = refreshFailure {
+      let age = now().timeIntervalSince(failure.at)
+      if age >= 0 && age < Self.refreshFailureCooldown { throw failure.error }
+      refreshFailure = nil
+    }
     let epoch = authEpoch
     let revision = identityRevision
     let waiter = UUID()
@@ -1027,23 +1115,31 @@ public actor BiliService {
         let payload = try await appPost(
           "/api/oauth2/refreshToken",
           fields: ["access_token": current.accessToken, "refresh_token": current.refreshToken],
-          epoch: epoch, accessKey: current.accessToken)
+          epoch: epoch, accessKey: current.accessToken, distinguishBusinessRejection: true)
         try checkIdentity(revision, epoch: epoch)
         let token = try saveToken(payload, epoch: epoch, refreshing: current)
+        refreshFailure = nil
         publishIdentity()
         return token
       } catch AuthFailure.transport where attempt == 0 {
         try checkIdentity(revision, epoch: epoch)
         try await Task.sleep(for: .milliseconds(250))
-      } catch {
+      } catch let rejection as RefreshBusinessRejection {
         try checkIdentity(revision, epoch: epoch)
         defer { publishIdentity() }
         appToken = nil
-        // Token failure invalidates RPC results, without cancelling this refresh or its waiters.
+        // A business rejection invalidates RPC results, without cancelling this refresh or its waiters.
         identityRevision &+= 1
+        resetWBIKeys()
         for cancel in rpcRequests.values { cancel() }
         rpcRequests.removeAll()
         try credentials.saveToken(nil)
+        throw AuthFailure.rejected(rejection.code)
+      } catch {
+        try checkIdentity(revision, epoch: epoch)
+        // Cancellation never poisons the next attempt. HTTP failures are not business rejections.
+        if error is CancellationError { throw error }
+        refreshFailure = (now(), error)
         throw error
       }
     }

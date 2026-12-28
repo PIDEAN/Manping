@@ -23,6 +23,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from resource_bundles import copy_resource_bundles  # noqa: E402
+from performance_check import cpu_sample, cpu_seconds  # noqa: E402
 
 PERF_APP = ROOT / '.build/perf/满屏 Perf.app'
 
@@ -56,6 +57,19 @@ def build_perf_app(template, app=PERF_APP):
     return app
 
 
+def resource_summary(samples):
+    """Use cumulative process CPU time, not the decaying %CPU from before the scroll."""
+    if len(samples) < 2:
+        raise RuntimeError('Not enough scroll resource samples')
+    start, end = samples[0], samples[-1]
+    elapsed = end[0] - start[0]
+    if elapsed <= 0 or end[1] < start[1]:
+        raise RuntimeError('Invalid scroll resource samples')
+    return {'sample_seconds': round(elapsed, 3), 'sample_count': len(samples),
+            'process_cpu_pct': round((end[1] - start[1]) / elapsed * 100, 2),
+            'sampled_peak_rss_mib': round(max(s[2] for s in samples) / 1024, 2)}
+
+
 def run_once(binary, args, output, label, index):
     name = f'{label}-{args.page}-{index}'
     log_path = output / (name + '.log')
@@ -65,6 +79,7 @@ def run_once(binary, args, output, label, index):
     with log_path.open('w') as handle:
         process = subprocess.Popen(command, stdout=handle, stderr=handle)
         sampler = None
+        resources = []
         start = time.monotonic()
         load_before = os.getloadavg()[0]
         try:
@@ -72,6 +87,13 @@ def run_once(binary, args, output, label, index):
                 elapsed = time.monotonic() - start
                 if elapsed > args.seconds + 40:
                     raise RuntimeError(name + ': diagnostic timed out')
+                if args.resources and (not resources or elapsed - resources[-1][0] >= .5):
+                    progress = log_path.read_text()
+                    if 'PERF scroll driver' in progress and 'PERF scroll END' not in progress:
+                        _, rss = cpu_sample(process.pid)
+                        cpu = cpu_seconds(process.pid)
+                        if rss is not None and cpu is not None:
+                            resources.append((elapsed, cpu, rss))
                 # Profile the main thread mid-scroll (after the 2 s warm-up and the first sweep).
                 if args.sample_seconds and sampler is None and 'PERF scroll driver' in log_path.read_text():
                     time.sleep(3)
@@ -98,6 +120,8 @@ def run_once(binary, args, output, label, index):
     if process.returncode != 0 or report is None or 'PERF FAIL' in text or not report['scroll']['verified']:
         raise RuntimeError(name + ': incomplete diagnostic; see ' + str(log_path))
     report['log'] = str(log_path)
+    if args.resources:
+        report['resources'] = resource_summary(resources)
     # Other work on the machine (builds, sync) shifts frame pacing; keep it next to the numbers.
     report['loadavg_1m'] = [round(load_before, 2), round(os.getloadavg()[0], 2)]
     return report
@@ -126,6 +150,9 @@ def summarize(runs):
         'card_hover_events_per_s': lambda r: r.get('card_hover_events_per_s', 0),
         'card_hover_lifts_per_s': lambda r: r.get('card_hover_lifts_per_s', 0),
     }
+    if all('resources' in r for r in runs):
+        keys['process_cpu_pct'] = lambda r: r['resources']['process_cpu_pct']
+        keys['sampled_peak_rss_mib'] = lambda r: r['resources']['sampled_peak_rss_mib']
     return {key: round(statistics.median(get(r) for r in runs), 4) for key, get in keys.items()}
 
 
@@ -146,9 +173,12 @@ def main():
              'away: place the window so the pointer is outside it when the screen allows')
     parser.add_argument('--runs', type=int, default=1)
     parser.add_argument('--sample-seconds', type=int, default=0, help='also run /usr/bin/sample on the app mid-scroll')
+    parser.add_argument('--resources', action='store_true', help='sample process CPU time and RSS during scrolling')
     parser.add_argument('--label', default='run')
     parser.add_argument('--output', type=Path, default=ROOT / '.build/scroll-fps')
     args = parser.parse_args()
+    if args.resources and args.sample_seconds:
+        parser.error('Measure CPU and RSS separately from profiling')
     output = args.output.resolve()
     if not output.is_relative_to((ROOT / '.build').resolve()):
         parser.error('Raw logs and reports must remain under .build')

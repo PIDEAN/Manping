@@ -1,5 +1,7 @@
 # 第一阶段关键链路证据
 
+0.1.6 的发布检查见[版本验收](Parity.md#016-发布检查)。本页的[实播与渲染复验](#时间轴修复后的实播与渲染复验)、[预设实播](#画面增强运行检查2026-12-26)、[嵌入式渲染和字幕](#嵌入式渲染字幕和颜色2026-12-27)与[播放器截图](Performance.md#2026-12-27-截图与播放连续性)记录各次本地构建，不能直接套用到其它构建。
+
 环境：2026-10-13，macOS 27.0.1、M1 Max 64GB、内置 XDR、Xcode 27、Swift 6.4。仓库最初为空 main；当前实现阶段为关键链路 baseline；用户完整交付条件不变，完整原生移植未完成。
 
 ## 重现与构建
@@ -128,3 +130,78 @@ RPC 四项修复及新增5个 fixture见 [RPC.md](RPC.md)。最终全量70 tests
 
 integration封存包已由用户完成真实TV App Token登录和同包重启恢复；[public VT样本](evidence/live-bv-vt.md)仅验证特定qn80素材。最新renderer包未进行真实账号／线上RPC联调；现有Web WBI播放请求与原版App签名REST的差异尚未移植。下一模块未启动，完整移植未完成。
 
+## 画面增强运行检查（2026-12-26）
+
+在 M1 Max 的 arm64 Release 包上，分别启动未启用增强的基线和 30 个预设。隔离模式只读本地合成视频，固定视口为 1,280 × 720 像素，目标为 sRGB、203 nits。各进程使用全新报告路径。检查程序要求实际视频时间和多个采样秒数均有推进，至少采到第 30 帧，图像峰值和哈希有效，shader 链接成功，媒体隔离经运行日志确认。开启增强时还必须有额外的链接，画面样本哈希须与基线不同。进程正常退出本身不足以通过。
+
+首次按默认 6 秒、nnedi3 按 12 秒观察，`ArtCNN/C4F32`、`C4F32_DN`、`C4F32_DS` 和 `nnedi3/ProMax` 没有在限时内测到有效画面。保留这四项失败。在 32 秒观察窗口内重跑四档及基线，媒体时钟全部推进至 17.967 秒。延长观察可确认最终能显示画面，仍需分别考虑初次编译与日常播放的等待时间。
+
+随后固定为同一份 320 × 180、30 fps、时长 18 秒的静态画面视频。解码后 540 帧的 `framemd5` 相同，文件 SHA-256 为 `00e34d0894f26dd425273cce299405a5df2d17204fd7872f9538f8c32f62cf9d`。每项观察 22 秒。同步对象修复前的 31 项均实际出帧，分别得到 31 个不同的画面样本哈希。11 项存在显示丢帧，其中 `Anime4K/HighAA` 为 63 帧，`nnedi3/ProMax` 为 43 帧。
+
+```sh
+python3 scripts/verify_shader_runtime.py --app "$APP" --media "$STATIC_VIDEO" \
+  --isolated --seconds 22 --out "$OUT"
+```
+
+初测、延时复验和固定样本对照分别见本机 `.build/polish/shader-matrix/`、`shader-long/` 和 `shader-exact/`。以上运行检查未修改 shader 权重。画面采样哈希无法替代全图逐像素比较，先前的 `pixelEquivalent=false` 仍有效。不同增强组合、真实 HDR 显示器和长时实时性能未由这项测试覆盖。
+
+## 嵌入式渲染、字幕和颜色（2026-12-27）
+
+CGL 测试程序还在使用旧的三参数 `bili_mpv_create`。改用当前的隔离初始化接口，并要求运行日志显示 `isolation_mask=7`。两个 Python 入口支持独立输出目录和显式工具、样本与库路径。命中缓存仍检查命令、库、媒体、画面和日志。新运行和缓存结果都要有非黑的有限像素、实际渲染帧、推进后的媒体时间和正确的 FBO 格式。
+
+首次在 1,536 × 864 下运行 ArtCNN 非整数缩放，预线性化检查失败。同一输入再次短测仍只有一帧，媒体时间已到 1.767 秒，但画面没有有效取样。将观察延长到 12 秒后有 323 帧，并实际走了预线性化路径。检查计时发现，原 C 程序用开始和结束的整数秒字段相减，最多可能提前近一秒退出。现在用完整的单调时钟差值。随后在明确标记 BT.709 的输入上，3 秒复测有 68 帧，12 秒有 339 帧。编译缓存和输入标记也可能影响结果，不能把所有差异都归于计时。
+
+- 新库 `ac725ac5fc6dc0d1…` 对照本轮初始库 `b04b31c87ff49a3c…`，两者都来自本地测试包。先用 6 组中性灰阶与 libplacebo 7.360.1 的 CPU 结果比较，最大绝对误差为 0.00048841 以内，原判据小于 0.001。
+- 独立的 28 项回归全部通过，覆盖放大、缩小、非整数缩放、裁切、旋转、奇数尺寸、Lanczos、透明、LINEAR、SIGMOID、字幕、黑位、元数据变化、暂停重绘及 HDR 输入。字幕混合改变 7,055 个像素。播放中和暂停时分别变更目标峰值 20 次，均未比对应基线增加 shader 链接数。
+- 透明、3 个 PQ 目标和 1 个 HLG 目标共 5 对原始 PFM 全图逐像素相同，文件哈希也相同。PQ 实测 VideoToolbox，HLG 用 FFV1 软解。最初的 PQ 文件首帧与其余帧不同，正式对照使用重新封装的 180 帧固定样本。SDR 360 帧和 PQ 180 帧均分别确认全部解码帧哈希相同。以上对照只评估新旧 libmpv，未改变跨渲染器数值残差的结论。
+- 本机原始数据保留在 `.build/polish/renderer-offline/`。早期失败在 `regressions/`，修正后在 `linear-timed/` 与 `regressions-exact/`。没有覆盖历史的 `docs/evidence` 报告。
+
+复测使用本地静态 640 × 360 BT.709 视频和 HEVC Main 10、BT.2020、PQ 色条。设置 `APP`、`BEFORE` 为两个本地应用包的绝对路径，`OUT` 为新的输出目录，`PL` 为对应 libplacebo 的安装目录，`SDR` 和 `PQ` 为上述两段视频。Python 环境需有 NumPy。
+
+```sh
+mkdir -p "$OUT"
+LIB="$APP/Contents/Frameworks"
+FF="$APP/Contents/MacOS/ffmpeg"
+xcrun clang -O2 -arch arm64 -I Sources/CMpv/include -Wno-deprecated-declarations \
+  scripts/fixtures/renderer_compatibility.c Sources/CMpv/bridge.c -framework OpenGL \
+  -Wl,-rpath,"$LIB" -o "$OUT/renderer-fixture"
+xcrun clang -O2 -arch arm64 -I "$PL/include" scripts/fixtures/renderer_color_reference.c \
+  "$LIB/libplacebo.360.dylib" -Wl,-rpath,"$LIB" -o "$OUT/color-reference"
+python3 scripts/verify_renderer_linear.py --out "$OUT/linear" --ffmpeg "$FF" \
+  --fixture "$OUT/renderer-fixture" --library "$LIB/libmpv.2.dylib" --reference "$OUT/color-reference"
+python3 scripts/verify_renderer_regressions.py --out "$OUT/regressions" --ffmpeg "$FF" \
+  --fixture "$OUT/renderer-fixture" --library "$LIB/libmpv.2.dylib" \
+  --baseline-library "$BEFORE/Contents/Frameworks/libmpv.2.dylib" --artcnn-seconds 12 \
+  --static "$SDR" --bars "$OUT/linear/sdr-bars.mkv" --hdr "$PQ"
+```
+
+### 同步对象修复后的完整预设对照
+
+截图优化前的集成包重新运行同一份 320 × 180 静态视频及 22 秒观察窗口，未更改视口、目标亮度和画面判据。31 个进程全部通过媒体隔离、画面和播放推进检查。每项都使用 VideoToolbox，播放位置均到达 17.967 秒，解码丢帧为 0。包括无增强基线在内，31 个采样哈希彼此不同，逐项与修复前的 `shader-exact/` 结果相同。新报告在 `.build/polish/shader-verified/`。
+
+| 显示丢帧 | 修复前 | 截图优化前的集成包 |
+| --- | ---: | ---: |
+| 至少丢一帧的组数 | 11 / 31 | 16 / 31 |
+| 全部进程计数之和 | 150 | 84 |
+| Anime4K/HighAA | 63 | 6 |
+| nnedi3/ProMax | 43 | 35 |
+
+各次运行包含首次渲染和编译，不能从单轮合计推断所有预设都更快。增强依然可能导致等待或丢帧。以上哈希来自渲染器的采样点，与前节五组完整 PFM 逐像素比较的含义不同。
+
+### 截图优化后的测试包复验（2026-12-27）
+
+使用 `delivery5` 的隔离副本和随附渲染库。30 个画面增强预设与无增强基线，各以独立进程实播同一份固定画面的 320 × 180 视频，目标 1,280 × 720，每组观察 22 秒。31 个进程均验证媒体隔离，得到非空画面，并将媒体时间推进到约 17.967 秒。31 个渲染采样哈希各不相同，按预设逐一核对，全部与 `shader-exact/` 里的对应结果一致。这只证明采样点一致。
+
+有 11 / 31 组显示丢帧，合计 68 帧，其中 `nnedi3/ProMax` 为 31 帧、`Anime4K/HighAA` 为 3 帧。解码丢帧为 0。包括了首次绘制和编译时间，未推断所有预设都更省时，也没有以小样本代替 4K 增强压力测量。报告在 `.build/polish/shader-picture/summary.json`。
+
+重新编译独立的 CGL 测试程序，使用当前 `bridge.c` 并链接同一份 libmpv。6 项线性转换测试中，中性色 RGB 与 CPU 参考的最大绝对误差约为 0.0004884。28 项渲染回归均通过，涉及裁切、旋转、非整数缩放、字幕、暂停、元数据变化、PQ 与 HLG 等。与原库直接对照的透明通道、两项 PQ 线性输出、PQ 转 SDR 及 HLG 共 5 组完整浮点画面逐像素相同。已核对报告中的输入、库、日志和帧哈希，缓存复用试验接受了匹配的记录，拒绝 9 种不一致或无效记录。线性和回归数据在 `renderer-offline/linear-picture/` 及 `renderer-offline/regressions-picture/`。
+
+有一项动态几何样本需要另外说明。两次 `odd` 运行的完整画面哈希不同，结束时的媒体时间分别为 3.000 秒和 2.967 秒。先逐帧解码两份 641 × 361、30 fps 的动态输入，180 帧按顺序全部一致。再将从 0 开始编号的第 89 和 90 帧分别固定成 180 帧静态样本，验证所有帧的像素哈希与指定源帧一致。使用原库和新库各渲染两份样本，两对浮点画面分别完全相同。第 89 号源帧还原了 2.967 秒那张图，第 90 号还原了 3.000 秒那张。该差异已定位为取样时刻相差一帧，记录在 `renderer-offline/odd-comparison/evidence.json`。
+
+### 时间轴修复后的实播与渲染复验
+
+2026-12-27，使用 `delivery8` 的隔离副本，逐进程重跑同一份 320 × 180 静态样本。输出为 1,280 × 720，每组观察 22 秒。30 个增强预设和无增强基线全部使用 VideoToolbox，媒体时间均推进至约 17.967 秒，无 shader 链接错误及解码丢帧。31 个采样哈希各异，逐项与 `shader-exact/` 和 `shader-picture/` 相同。本次 23 组有显示丢帧，共 120 帧，其中 `nnedi3/ProMax` 37 帧，`Anime4K/HighAA` 6 帧。显示丢帧包含初次编译和绘制，历次合计波动较大。数据在 `.build/polish/shader-flow8/summary.json`。
+
+用当前 C 桥重新编译测试程序。6 个线性转换样本中，中性色与 CPU 参考的最大绝对误差为 0.00048841 以内。28 项回归通过，其中字幕改变 7,055 个像素，透明通道、两种 PQ 线性输出、PQ 转 SDR、HLG 的浮点画面各自与原库逐像素相同。这里验证离屏输出，未测屏幕的物理亮度或外接显示器。
+
+复用缓存前会核对测试程序、库、生成输入的方式、媒体、shader 等附加文件、调用参数、画面和日志。用一条有效记录作对照，拒绝了 12 种证据有误或不完整的记录。再以同一组参数附加 `--resume-at hlg` 真实续跑，前 27 项记录经复验保持不变，测试生成的 3 份 MKV 未被重写。原始输出中只更新末项的日志和 PFM，HLG 画面哈希与续跑前一致。记录在 `.build/polish/renderer-offline/` 下的 `linear-flow8/`、`regressions-flow8/` 和 `flow8-original-hlg/cache-check.json`。

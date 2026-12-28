@@ -1,4 +1,5 @@
 import AppKit
+import Combine
 import ManpingCore
 import CMpv
 import CoreGraphics
@@ -6,6 +7,53 @@ import Foundation
 import ImageIO
 import QuartzCore
 import SwiftUI
+
+struct PlaybackBoundary {
+  let generation: Int
+  let time: Double
+  let vo: Double
+  let decoder: Double
+
+  init?(generation: Int, time: Double?, vo: Double?, decoder: Double?) {
+    guard let time, time.isFinite, time >= 0,
+      let vo, vo.isFinite, vo >= 0, vo.rounded() == vo,
+      let decoder, decoder.isFinite, decoder >= 0, decoder.rounded() == decoder
+    else { return nil }
+    self.generation = generation
+    self.time = time
+    self.vo = vo
+    self.decoder = decoder
+  }
+
+  func interval(to end: Self, fps: Double) -> (
+    frames: Double, vo: Double, decoder: Double, percent: Double
+  )? {
+    guard generation == end.generation, end.time > time, end.vo >= vo, end.decoder >= decoder
+    else { return nil }
+    let frames = (end.time - time) * fps
+    guard frames.isFinite, frames > 0 else { return nil }
+    let voDelta = end.vo - vo
+    let decoderDelta = end.decoder - decoder
+    let percent = (voDelta + decoderDelta) / frames * 100
+    guard percent.isFinite else { return nil }
+    return (frames, voDelta, decoderDelta, percent)
+  }
+}
+
+/// A VO swap is not evidence of visible playback. Require a single uninterrupted
+/// exposure interval as well as actual draws and the original hardware/drop checks.
+struct PlaybackMeasurement {
+  let initialExposure: UUID?
+  let finalExposure: UUID?
+  let rendered: Int
+  let dropPercent: Double
+  let hardware: String
+
+  var continuouslyExposed: Bool { initialExposure != nil && initialExposure == finalExposure }
+  var passed: Bool {
+    continuouslyExposed && rendered > 0 && dropPercent < 0.1 && hardware.hasPrefix("videotoolbox")
+  }
+}
 
 /// Explicit developer diagnostics are available in optimized Release builds.
 /// Invalid performance arguments still force fixture isolation before AppModel initializes.
@@ -40,6 +88,7 @@ enum PerformanceOptions {
       parts.query == nil, parts.fragment == nil, parts.path == (backup ? "/backup/media.mp4" : "/primary/media.mp4") else { return nil }
     return parts.url
   }
+  static var networkAudio: URL? { value("--perf-network-audio").flatMap { networkURL($0) } }
   static var networkDirect: Bool { arguments.contains("--perf-network-direct") }
   static var networkCancelRefresh: Bool { arguments.contains("--perf-network-cancel-refresh") }
   static var networkThird: URL? { value("--perf-network-third").flatMap { networkURL($0, backup: true) ?? networkURL($0) } }
@@ -75,8 +124,7 @@ enum PerformanceOptions {
   private static let scrollShapeOptions = ["--perf-scroll-hz", "--perf-scroll-seconds", "--perf-scroll-speed", "--perf-covers", "--perf-pointer"]
   static var playsLocalMedia: Bool {
     #if DEBUG
-    // The README demo (DemoDirector) plays its local file over the offline samples.
-    if DemoConfig.playsLocalMedia { return true }
+    if DemoConfig.playsLocalMedia || DebugFullScreenProbe.localMedia != nil { return true }
     #endif
     return requested && (arguments.contains("--perf-play-local") || arguments.contains("--perf-stability") || arguments.contains("--perf-memory-stress") || arguments.contains("--perf-network") || anonymousRequested)
   }
@@ -86,7 +134,7 @@ enum PerformanceOptions {
     _ = try DiagnosticAudioTuning(arguments: arguments)
     let count = ["--perf-anonymous-bvid", "--perf-anonymous-live", "--perf-scroll", "--perf-play-local", "--perf-stability", "--perf-memory-stress", "--perf-network"].filter(arguments.contains).count
     guard count == 1 else { throw Failure.arguments }
-    if ["--perf-network-seconds", "--perf-network-backup", "--perf-network-refresh", "--perf-network-direct", "--perf-network-third", "--perf-network-refresh-backup", "--perf-network-cancel-refresh", "--perf-network-hide-seconds", "--perf-network-hidden-reload-at", "--perf-network-node-policy"].contains(where: arguments.contains), !arguments.contains("--perf-network") { throw Failure.arguments }
+    if ["--perf-network-audio", "--perf-network-seconds", "--perf-network-backup", "--perf-network-refresh", "--perf-network-direct", "--perf-network-third", "--perf-network-refresh-backup", "--perf-network-cancel-refresh", "--perf-network-hide-seconds", "--perf-network-hidden-reload-at", "--perf-network-node-policy"].contains(where: arguments.contains), !arguments.contains("--perf-network") { throw Failure.arguments }
     if arguments.contains("--perf-anonymous-seconds"), !anonymousRequested { throw Failure.arguments }
     if anonymousRequested {
       guard arguments.contains("--skip-auth"), anonymousSeconds.isFinite, (300...600).contains(anonymousSeconds),
@@ -100,6 +148,8 @@ enum PerformanceOptions {
     }
     if arguments.contains("--perf-network") {
       guard let raw = value("--perf-network"), let url = networkURL(raw),
+        (!arguments.contains("--perf-network-audio") ||
+          (arguments.filter { $0 == "--perf-network-audio" }.count == 1 && networkAudio != nil)),
         (!arguments.contains("--perf-network-backup") || networkBackup != nil),
         (!arguments.contains("--perf-network-refresh") || networkRefresh != nil),
         (!arguments.contains("--perf-network-third") || networkThird != nil),
@@ -511,8 +561,11 @@ enum PerformanceCoverData {
     guard model.player.mediaIsolationVerified else { throw PerformanceOptions.Failure.playbackUnavailable }
     model.player.commentsEnabled = false
     model.player.set("volume", "0")
-    if checkDelayedLoad { try await delayedNavigationLoad(file: file, model: model, phase: "initial", start: 0) }
-    else { model.player.load(video: file, audio: nil) }
+    if checkDelayedLoad {
+      try await delayedNavigationLoad(file: file, model: model, phase: .initial, start: 0)
+    } else {
+      model.player.load(video: file, audio: nil)
+    }
     try await wait {
       model.player.duration > 0 && model.player.time > 0.1 && model.player.engine != nil &&
         renderFrames(model.player) > 0
@@ -521,14 +574,13 @@ enum PerformanceCoverData {
   }
   /// Synthetic danmaku for `--perf-danmaku`: none, or 10 s of lines (two a second, every tenth
   /// one a top line) followed by 10 s without, repeated.
-  private static func danmakuTimeline(_ pattern: String, duration: Double) -> DanmakuTimeline {
-    guard pattern == "bursty" else { return DanmakuTimeline(comments: []) }
+  private static func danmakuComments(_ pattern: String, duration: Double) -> [DanmakuComment] {
+    guard pattern == "bursty" else { return [] }
     let times = Array(stride(from: 0.5, to: max(1, duration), by: 0.5))
-    let comments = times.enumerated().compactMap { index, time -> DanmakuComment? in
+    return times.enumerated().compactMap { index, time -> DanmakuComment? in
       guard time.truncatingRemainder(dividingBy: 20) < 10 else { return nil }
       return DanmakuComment(time: time, mode: index % 10 == 9 ? 5 : 1, text: "本地性能样本弹幕 \(index) · 满屏")
     }
-    return DanmakuTimeline(comments: comments)
   }
   private func danmakuSubmits() -> Int { DanmakuView.diagnosticEvidence["submits"] ?? 0 }
   private func playback(file: URL, model: AppModel) async throws {
@@ -538,23 +590,48 @@ enum PerformanceCoverData {
     try await openLocal(file: file, model: model, checkDelayedLoad: navigationCheck)
     if let pattern = PerformanceOptions.danmakuPattern {
       model.player.commentsEnabled = true
-      model.player.timeline = Self.danmakuTimeline(pattern, duration: model.player.duration)
+      model.player.replaceDanmaku(comments: Self.danmakuComments(pattern, duration: model.player.duration))
     }
     try await wait { model.player.time >= 5 }
     if navigationCheck {
       try await pausedBrowsing(model: model)
-      try await delayedNavigationLoad(file: file, model: model, phase: "reload", start: model.player.time)
-      try await delayedNavigationLoad(file: file, model: model, phase: "user-pause", start: model.player.time, browsing: false)
+      for phase in [NavigationLoad.reload, .userPause, .userResume] {
+        try await delayedNavigationLoad(
+          file: file, model: model, phase: phase, start: model.player.time)
+      }
       return
     }
     let player = model.player
-    let startTime = player.time
+    // Include both queue reads in the uninterrupted exposure requirement.
+    let startExposure = player.surface?.exposureID
+    guard let start = await player.diagnosticPlaybackBoundary(), start.time >= 5 else {
+      throw PerformanceOptions.Failure.countersUnavailable
+    }
     let startRenderFrames = renderFrames(player)
     let startSubmits = danmakuSubmits(), startHost = CACurrentMediaTime()
     let startDanmaku = DanmakuView.diagnosticEvidence
-    guard let startVO = player.metrics["frame-drop-count"], let startDecoder = player.metrics["decoder-frame-drop-count"] else { throw PerformanceOptions.Failure.countersUnavailable }
-    Self.log("PERF playback WARM media_s=\(startTime) hwdec_current=\(player.hardware) vo_drop=\(startVO) decoder_drop=\(startDecoder) danmaku_lines=\(player.timeline.count) comments_enabled=\(player.commentsEnabled) engine_profile=\(player.engineProfile) power=\(PowerState.shared.level) source_transfer=\(player.videoGamma)")
-    try await wait(seconds: max(70, player.duration + 15)) { player.eofReached || player.time >= player.duration }
+    Self.log("PERF playback WARM media_s=\(start.time) hwdec_current=\(player.hardware) vo_drop=\(start.vo) decoder_drop=\(start.decoder) danmaku_lines=\(player.timeline.count) comments_enabled=\(player.commentsEnabled) engine_profile=\(player.engineProfile) power=\(PowerState.shared.level) source_transfer=\(player.videoGamma)")
+    var nextSample = startHost
+    try await wait(seconds: max(70, player.duration + 15)) {
+      let now = CACurrentMediaTime()
+      if now >= nextSample {
+        let warm = nextSample == startHost
+        nextSample = now + 1
+        let vo = warm ? start.vo : (player.metrics["frame-drop-count"] ?? -1)
+        let decoder = warm ? start.decoder : (player.metrics["decoder-frame-drop-count"] ?? -1)
+        let window = player.surface?.window
+        let stats = DanmakuView.diagnosticEvidence
+        Self.log(
+          "PERF playback SAMPLE elapsed_s=\(now - startHost) wall_s=\(Date().timeIntervalSince1970) media_s=\(warm ? start.time : player.time)"
+            + " visible=\(window?.occlusionState.contains(.visible) == true ? 1 : 0) mini=\(window?.isMiniaturized == true ? 1 : 0)"
+            + " expected=\(player.presentationExpected ? 1 : 0) frames=\(renderFrames(player))"
+            + " vo_drop=\(vo) decoder_drop=\(decoder) counter_source=\(warm ? "warm" : "cached")"
+            + " submits=\(stats["submits"] ?? 0) confirmed=\(stats["framePresented"] ?? 0) unconfirmed=\(stats["frameNotPresented"] ?? 0)"
+            + " " + (player.surface?.offscreenEvidence ?? "")
+        )
+      }
+      return player.eofReached || player.time >= player.duration
+    }
     let elapsed = CACurrentMediaTime() - startHost
     let submits = danmakuSubmits() - startSubmits
     let danmaku = DanmakuView.diagnosticEvidence
@@ -565,13 +642,30 @@ enum PerformanceCoverData {
       DanmakuView.diagnosticEvidence.sorted { $0.key < $1.key }.map { "\($0.key):\($0.value)" }.joined(separator: ",")))
     Self.log("PERF playback DISPLAY \(player.surface?.displayEvidence ?? "unavailable")")
     await delay(0.15)
-    guard let endVO = player.metrics["frame-drop-count"], let endDecoder = player.metrics["decoder-frame-drop-count"], player.time > startTime else { throw PerformanceOptions.Failure.countersUnavailable }
-    let expectedFrames = (player.time - startTime) * fps
-    let vo = max(0, endVO - startVO), decoder = max(0, endDecoder - startDecoder)
-    let dropPercent = (vo + decoder) / expectedFrames * 100
-    let hardwarePass = player.hardware.hasPrefix("videotoolbox")
-    Self.log("PERF playback render_frames_delta=\(renderFrames(player) - startRenderFrames) render_evidence=\(player.surface?.renderEvidence ?? "unavailable")")
-    Self.log(String(format: "PERF playback END file=%@ start_s=%.3f end_s=%.3f expected_cfr_frames=%.1f vo_drop_delta=%.0f decoder_drop_delta=%.0f total_drop_pct=%.6f hwdec_current=%@ estimated_vf_fps=%@ threshold_pct=0.1 result=%@", file.lastPathComponent, startTime, player.time, expectedFrames, vo, decoder, dropPercent, player.hardware, player.metrics["estimated-vf-fps"].map { String(format: "%.3f", $0) } ?? "unavailable", dropPercent < 0.1 && hardwarePass ? "PASS" : "FAIL"))
+    guard let end = await player.diagnosticPlaybackBoundary(),
+      let interval = start.interval(to: end, fps: fps)
+    else { throw PerformanceOptions.Failure.countersUnavailable }
+    Self.log(
+      String(
+        format:
+          "PERF playback COUNTERS vo_start=%.0f vo_end=%.0f decoder_start=%.0f decoder_end=%.0f",
+        start.vo, end.vo, start.decoder, end.decoder))
+    let measurement = PlaybackMeasurement(
+      initialExposure: startExposure, finalExposure: player.surface?.exposureID,
+      rendered: renderFrames(player) - startRenderFrames, dropPercent: interval.percent,
+      hardware: player.hardware)
+    Self.log("PERF playback EXPOSURE continuous=\(measurement.continuouslyExposed ? 1 : 0)")
+    Self.log(
+      "PERF playback render_frames_delta=\(measurement.rendered) render_evidence=\(player.surface?.renderEvidence ?? "unavailable")"
+    )
+    Self.log(
+      String(
+        format:
+          "PERF playback END file=%@ start_s=%.3f end_s=%.3f expected_cfr_frames=%.1f vo_drop_delta=%.0f decoder_drop_delta=%.0f total_drop_pct=%.6f hwdec_current=%@ estimated_vf_fps=%@ threshold_pct=0.1 result=%@",
+        file.lastPathComponent, start.time, end.time, interval.frames, interval.vo, interval.decoder,
+        interval.percent, player.hardware,
+        player.metrics["estimated-vf-fps"].map { String(format: "%.3f", $0) } ?? "unavailable",
+        measurement.passed ? "PASS" : "FAIL"))
   }
   private func waitForLoad(_ player: PlayerModel, until predicate: (PlayerModel.DiagnosticLoadSample) -> Bool) async throws -> PlayerModel.DiagnosticLoadSample {
     let deadline = CACurrentMediaTime() + 12
@@ -584,32 +678,82 @@ enum PerformanceCoverData {
     }
     throw PerformanceOptions.Failure.timedOut
   }
-  /// Pause after loadfile returned, but before mpv applies its captured pause=no.
-  /// The production on_load hook must repair that stale option before audio starts.
-  private func delayedNavigationLoad(file: URL, model: AppModel, phase: String, start: Double, browsing: Bool = true) async throws {
+  private enum NavigationLoad: String {
+    case initial
+    case reload
+    case userPause = "user-pause"
+    case userResume = "user-resume"
+  }
+  /// Change intent after loadfile returns, before mpv applies its file-local pause.
+  private func delayedNavigationLoad(
+    file: URL, model: AppModel, phase kind: NavigationLoad, start: Double
+  ) async throws {
     let player = model.player
+    let phase = kind.rawValue
+    let browsing = kind == .initial || kind == .reload
+    let capturedPause = kind == .userResume
     guard let counter = player.surface?.diagnosticFrameCounter(),
       let before = await player.diagnosticLoadSample(),
       await player.diagnosticHoldNextLoad() else { throw PerformanceOptions.Failure.playbackUnavailable }
-    player.load(video: file, audio: nil, start: start, paused: false)
+    player.load(video: file, audio: nil, start: start, paused: capturedPause)
+    // A poll can publish a wrong value and repair it again before the next
+    // diagnostic read. Observe every transition, starting before the barrier.
+    var trace = ""
+    let observation = player.$paused.removeDuplicates().sink { trace += $0 ? "1" : "0" }
+    let analyses = player.liveTextPauseAnalyses
+    let clears = player.liveTextResumeClears
     let held = try await waitForLoad(player) { $0.held }
     Self.log("PERF navigation LOAD_BARRIER phase=\(phase) held=\(held.held) loaded_before=\(before.loadedFiles) raw_pause=\(held.paused)")
     guard held.loadedFiles == before.loadedFiles else { throw PerformanceOptions.Failure.countersUnavailable }
     if browsing {
       model.openOverlay(.userSpace(946974))
       try await wait { player.surface == nil && player.browsingSuspended && player.paused }
-    } else { player.set("pause", "yes") }
+    } else {
+      let toggles = [!capturedPause, capturedPause, !capturedPause]
+      for expected in toggles {
+        player.togglePause()
+        // Read back after the queued setter, keeping the file options held.
+        guard let step = await player.diagnosticLoadSample(), step.held, step.paused == expected,
+          player.paused == expected, player.playbackIntended == !expected
+        else {
+          throw PerformanceOptions.Failure.playbackUnavailable
+        }
+        await delay(0.12)
+      }
+    }
     let entered = await player.diagnosticLoadSample()
+    let releaseFrames = counter()
+    let releaseTime = CACurrentMediaTime()
     await player.diagnosticReleaseLoad()
     Self.log("PERF navigation LOAD_RELEASE phase=\(phase) entered_pause=\(String(describing: entered?.paused))")
     _ = try await waitForLoad(player) {
       !$0.held && $0.loadedFiles > before.loadedFiles && $0.time != nil
     }
+    let loadedFrames = counter()
+    let loadedAfter = CACurrentMediaTime() - releaseTime
     await delay(0.4)
+    if capturedPause {
+      try await wait { player.time > start + 0.3 && player.powerAssertionHeld }
+    }
     guard let first = await player.diagnosticLoadSample(), let firstTime = first.time else {
       throw PerformanceOptions.Failure.countersUnavailable
     }
+    let expectedTrace = browsing ? "01" : (capturedPause ? "1010" : "0101")
+    let analysisDelta = player.liveTextPauseAnalyses - analyses
+    let clearDelta = player.liveTextResumeClears - clears
+    let tracePassed =
+      trace == expectedTrace && entered?.paused == !capturedPause && first.paused == !capturedPause
+      && player.paused == !capturedPause && player.powerAssertionHeld == capturedPause
+      && analysisDelta == (kind == .userPause ? 1 : 0) && clearDelta == (kind == .userPause ? 0 : 1)
+    observation.cancel()
+    Self.log(
+      "PERF navigation PAUSE_TRACE phase=\(phase) published=\(trace) analyses=\(analysisDelta) clears=\(clearDelta) result=\(tracePassed ? "PASS" : "FAIL")"
+    )
+    guard tracePassed else { throw PerformanceOptions.Failure.countersUnavailable }
+    if capturedPause { return }
     let frames = counter(), submits = danmakuSubmits()
+    let observedAfter = CACurrentMediaTime() - releaseTime
+    let analysisAtStart = player.liveText.analysis != nil
     await delay(1.5)
     guard let last = await player.diagnosticLoadSample(), let lastTime = last.time else {
       throw PerformanceOptions.Failure.countersUnavailable
@@ -621,6 +765,11 @@ enum PerformanceCoverData {
     let audioNeverStarted = first.audioTime == nil && last.audioTime == nil && !first.eof && !last.eof
     func seconds(_ value: Double?) -> String { value.map { String(format: "%.6f", $0) } ?? "unavailable" }
     let renderDelta = counter() - frames, danmakuDelta = danmakuSubmits() - submits
+    // FILE_LOADED can precede the replacement frame. Keep the original observation window
+    // and report whether a visible layer had already rendered before it began.
+    Self.log(String(format: "PERF navigation OBSERVATION phase=%@ visible=%d loaded_s=%.4f begin_s=%.4f preloaded_frames=%d settled_frames=%d analysis_begin=%d analysis_end=%d",
+      phase, player.surface == nil ? 0 : 1, loadedAfter, observedAfter, loadedFrames - releaseFrames,
+      frames - loadedFrames, analysisAtStart ? 1 : 0, player.liveText.analysis == nil ? 0 : 1))
     let passed = entered?.paused == true && first.paused && last.paused && first.audioSelected && last.audioSelected &&
       ["coreaudio", "avfoundation"].contains(first.audioOutput) && first.audioOutput == last.audioOutput && drift < 0.05 &&
       (audioNeverStarted || (audioDrift.map { $0 < 0.05 } ?? false)) &&
@@ -723,7 +872,10 @@ enum PerformanceCoverData {
     if PerformanceOptions.networkNodePolicy == "manual" { model.cdn.select(host: url.host) }
     let stream = MediaStream(quality: 80, codec: "avc1", url: url, bandwidth: 8_000_000,
       label: "loopback", backupURLs: [PerformanceOptions.networkBackup, PerformanceOptions.networkThird].compactMap { $0 })
-    guard let prepared = await model.cdn.prepare(video: stream, audio: nil, avoidP2P: false, allowProbe: false)
+    let audioStream = PerformanceOptions.networkAudio.map {
+      MediaStream(quality: 30280, codec: "mp4a", url: $0, bandwidth: 192_000, label: "loopback")
+    }
+    guard let prepared = await model.cdn.prepare(video: stream, audio: audioStream, avoidP2P: false, allowProbe: false)
     else { throw PerformanceOptions.Failure.playbackUnavailable }
     let initialRenderFrames = renderFrames(player)
     let start = ProcessInfo.processInfo.systemUptime
@@ -740,7 +892,7 @@ enum PerformanceCoverData {
         }, downgrade: { false }, refresh: {
           if PerformanceOptions.networkCancelRefresh { throw CancellationError() }
           return (MediaStream(quality: 80, codec: "avc1", url: replacement, bandwidth: 8_000_000, label: "loopback",
-            backupURLs: PerformanceOptions.networkRefreshBackup.map { [$0] } ?? []), nil)
+            backupURLs: PerformanceOptions.networkRefreshBackup.map { [$0] } ?? []), audioStream)
         })
       } else { await model.attachCDN(to: player, ticket: prepared.ticket) }
     }
@@ -768,7 +920,7 @@ enum PerformanceCoverData {
         diagnosticHidden = false
       }
       if let reloadAt = PerformanceOptions.networkHiddenReloadAt, diagnosticSession == 1, beforeSample >= reloadAt {
-        guard let next = await model.cdn.prepare(video: stream, audio: nil, avoidP2P: false, allowProbe: false)
+        guard let next = await model.cdn.prepare(video: stream, audio: audioStream, avoidP2P: false, allowProbe: false)
         else { throw PerformanceOptions.Failure.playbackUnavailable }
         await loadPrepared(next)
         diagnosticSession += 1
@@ -786,6 +938,8 @@ enum PerformanceCoverData {
       let terminalAt = model.cdn.recoveryTerminalAt.flatMap { policyAt in
         player.terminalFailureAt.map { max(policyAt, $0) }
       }
+      // Otherwise the nil fallback can be inferred as an Int CVarArg for a floating-point field.
+      let terminalElapsed: Double = terminalAt.map { $0 - start } ?? -1
       let rawAdvancing = player.time > previousTime + 0.05
       let currentRenderFrames = renderFrames(player)
       let rawRenderAdvancing = currentRenderFrames > previousRenderFrames
@@ -809,7 +963,23 @@ enum PerformanceCoverData {
         terminalSettledElapsed = elapsed
       }
       // Never print Player.error/status or CDN event text: production messages may contain URLs.
-      Self.log(String(format: "PERF network SAMPLE elapsed_s=%.3f media_s=%.3f advancing=%d raw_advancing=%d raw_render_advancing=%d buffering=%d error=%@ eof=%d terminal=%d terminal_elapsed_s=%.3f terminal_settled_elapsed_s=%.3f buffer_s=%.3f stalls=%d events=%d recovery_attempts=%d refresh_attempts=%d automatic_reloads=%d expired_status=%d relay_connections=%d relay_inflight=%d relay_retries=%d relay_hedges=%d relay_bytes=%d rss_bytes=%llu", elapsed, player.time, advancing ? 1 : 0, rawAdvancing ? 1 : 0, rawRenderAdvancing ? 1 : 0, player.buffering ? 1 : 0, player.error == nil ? "none" : "present", player.eofReached ? 1 : 0, terminal ? 1 : 0, terminalAt.map { $0 - start } ?? -1, terminalSettledElapsed ?? -1, player.bufferedAhead, model.cdn.stalls, model.cdn.events.count, model.cdn.recoveryAttempts, model.cdn.refreshAttempts, model.cdn.automaticReloads, model.cdn.expiredStatus, snapshot.activeConnections, inflight, snapshot.retries, snapshot.hedgedRequests, snapshot.totalBytes, bili_process_resident_bytes()) + Self.audioFields(player) + " engine_idle=\(engine.idle.map { $0 ? "1" : "0" } ?? "unknown") raw_engine_advancing=\(rawEngineAdvancing)")
+      Self.log(
+        String(
+          format:
+            "PERF network SAMPLE elapsed_s=%.3f media_s=%.3f advancing=%d raw_advancing=%d raw_render_advancing=%d buffering=%d error=%@ eof=%d terminal=%d terminal_elapsed_s=%.3f terminal_settled_elapsed_s=%.3f buffer_s=%.3f stalls=%d events=%d recovery_attempts=%d refresh_attempts=%d automatic_reloads=%d expired_status=%d relay_connections=%d relay_inflight=%d relay_retries=%d relay_hedges=%d relay_bytes=%lld rss_bytes=%llu",
+          elapsed, player.time, advancing ? 1 : 0, rawAdvancing ? 1 : 0, rawRenderAdvancing ? 1 : 0,
+          player.buffering ? 1 : 0, player.error == nil ? "none" : "present",
+          player.eofReached ? 1 : 0, terminal ? 1 : 0, terminalElapsed,
+          terminalSettledElapsed ?? -1, player.bufferedAhead, model.cdn.stalls,
+          model.cdn.events.count, model.cdn.recoveryAttempts, model.cdn.refreshAttempts,
+          model.cdn.automaticReloads, model.cdn.expiredStatus, snapshot.activeConnections, inflight,
+          snapshot.retries, snapshot.hedgedRequests, Int64(snapshot.totalBytes),
+          bili_process_resident_bytes())
+          + " relay_delivered_bytes=\(model.cdn.relayDeliveredBytes) relay_read_reloads=\(model.cdn.relayReadReloads)"
+          + Self.audioFields(player)
+          + " engine_idle=\(engine.idle.map { $0 ? "1" : "0" } ?? "unknown") raw_engine_advancing=\(rawEngineAdvancing)"
+          + " relay_preserved_refreshes=\(model.cdn.relayPreservedRefreshes)"
+      )
       Self.log("PERF network PRESENTATION elapsed_s=\(String(format: "%.3f", elapsed)) hidden=\(diagnosticHidden ? 1 : 0) expected=\(player.presentationExpected ? 1 : 0) frames=\(currentRenderFrames) session=\(diagnosticSession)")
       previousTime = player.time
       previousRenderFrames = currentRenderFrames
@@ -996,11 +1166,21 @@ enum PerformanceCoverData {
       videoLayer = player.surface?.layer?.sublayers?.first { $0 is VideoLayer }
     }
   }
-  private func lifetimes(_ records: [WeakPlaybackRecord], current: PlayerModel, iteration: Int) {
-    let oldPlayers = records.filter { $0.player != nil && $0.player !== current }.count
-    let surfaces = records.filter { $0.surface != nil }.count
-    let layers = records.filter { $0.videoLayer != nil }.count
-    Self.log("PERF lifetime iteration=\(iteration) retained_old_players=\(oldPlayers) retained_surfaces=\(surfaces) retained_video_layers=\(layers) current_engine=\(current.engine == nil ? "closed" : "active") pool_reuses=\(MpvEnginePool.shared.reuses)")
+  private func lifetimes(
+    _ records: [WeakPlaybackRecord], current: PlayerModel, iteration: Int, postIdleACK: Bool = false
+  ) {
+    // Several playback sessions can refer to the very same layer parked in MpvEnginePool.
+    // Count live objects, retaining the old reference count separately for comparison.
+    let oldPlayers = records.enumerated().compactMap { index, record -> (Int, ObjectIdentifier)? in
+      guard let player = record.player, player !== current else { return nil }
+      return (index + 1, ObjectIdentifier(player))
+    }
+    let retained = Set(oldPlayers.map(\.1))
+    let surfaces = Set(records.compactMap { $0.surface.map(ObjectIdentifier.init) })
+    let layerReferences = records.compactMap { $0.videoLayer.map(ObjectIdentifier.init) }
+    let layers = Set(layerReferences)
+    let phase = postIdleACK ? " phase=post_idle_ack records=\(records.count)" : ""
+    Self.log("PERF lifetime iteration=\(iteration) retained_old_players=\(retained.count) retained_surfaces=\(surfaces.count) retained_video_layers=\(layers.count) current_engine=\(current.engine == nil ? "closed" : "active") pool_reuses=\(MpvEnginePool.shared.reuses) retained_layer_references=\(layerReferences.count) first_retained_open=\(oldPlayers.first?.0 ?? 0)\(phase)")
   }
   private func stability(file: URL, model: AppModel) async throws {
     let start = CACurrentMediaTime()
@@ -1097,6 +1277,9 @@ enum PerformanceCoverData {
     memory(phase: "memory_stress_idle", iteration: iterations, start: start)
     lifetimes(records, current: model.player, iteration: iterations)
     try await memoryCheckpoint(iteration: iterations, final: true, model: model)
+    if PerformanceOptions.memoryAcknowledgementDirectory != nil {
+      lifetimes(records, current: model.player, iteration: iterations, postIdleACK: true)
+    }
     Self.log("PERF memory_stress END player_open_close=\(iterations) actual_engines=\(iterations)")
   }
 

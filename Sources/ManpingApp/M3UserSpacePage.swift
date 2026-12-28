@@ -2,6 +2,14 @@ import AppKit
 import ManpingCore
 import SwiftUI
 
+enum SpaceHighlights {
+  /// Give the pinned clip one grid column, leaving at least two for the other works.
+  static func pinnedWidth(viewport: CGFloat) -> CGFloat {
+    let usable = viewport - Theme.gridPadding * 2 - Theme.gridSpacing * 2
+    return min(340, max(Theme.gridMinimum, floor(usable / 3)))
+  }
+}
+
 struct M3UserSpacePage: View {
   @ObservedObject var model: AppModel
   let mid: Int64
@@ -72,7 +80,7 @@ struct M3UserSpacePage: View {
   private var header: some View {
     VStack(alignment: .leading, spacing: 14) {
       HStack(alignment: .bottom, spacing: 18) {
-        CachedImage(url: profile?.avatar).frame(width: 84, height: 84).clipShape(Circle())
+        Thumbnail(url: profile?.avatar, width: 84, height: 84).clipShape(Circle())
           // A ring in the page colour separates the avatar from the banner behind it.
           .overlay(Circle().strokeBorder(Theme.panel(scheme), lineWidth: 3))
           .overlay(alignment: .bottomTrailing) {
@@ -137,12 +145,20 @@ struct M3UserSpacePage: View {
   private func countTitle(_ text: String, _ count: Int?) -> String { count.map { "\(text) \($0)" } ?? text }
   private var home: some View {
     VStack(alignment: .leading, spacing: 22) {
-      ViewThatFits(in: .horizontal) {
-        HStack(alignment: .top, spacing: 20) {
-          pinnedSection.frame(minWidth: 260, maxWidth: 340)
-          masterpieceSection.frame(minWidth: 500, maxWidth: .infinity)
+      if let overview = library.overview, !overview.pinned.isEmpty, !overview.masterpieces.isEmpty {
+        ViewThatFits(in: .horizontal) {
+          HStack(alignment: .top, spacing: Theme.gridSpacing) {
+            pinnedSection.containerRelativeFrame(.horizontal) { width, _ in
+              SpaceHighlights.pinnedWidth(viewport: width)
+            }
+            masterpieceSection.frame(minWidth: Theme.gridMinimum * 2 + Theme.gridSpacing, maxWidth: .infinity)
+          }
+          VStack(alignment: .leading, spacing: 20) { pinnedSection; masterpieceSection }
         }
-        VStack(alignment: .leading, spacing: 20) { pinnedSection; masterpieceSection }
+      } else {
+        // Width constraints belong to a pair, not to an absent section.
+        pinnedSection
+        masterpieceSection
       }
       HStack {
         Text("最新投稿").font(Theme.Font.section)
@@ -179,7 +195,7 @@ struct M3UserSpacePage: View {
             .font(Theme.Font.caption)
           Spacer()
           Button("重试完整列表") { Task { await library.retryFullSpace() } }.buttonStyle(AppButtonStyle(size: .small))
-        }.foregroundStyle(Theme.highlight).padding(12).background(Theme.highlight.opacity(0.1), in: RoundedRectangle(cornerRadius: Theme.Radius.sm))
+        }.foregroundStyle(Theme.warning(scheme)).padding(12).background(Theme.highlight.opacity(0.1), in: RoundedRectangle(cornerRadius: Theme.Radius.sm))
       }
       HStack(spacing: 8) {
         HStack(spacing: 2) {
@@ -198,10 +214,10 @@ struct M3UserSpacePage: View {
         if !selection.submitted.isEmpty { Button("清除") { keyword = ""; selection.submitted = "" } }
         playButton
       }
-      HStack(spacing: 8) {
+      FlowLayout(spacing: 8) {
         Button("全部") { tid = 0 }.buttonStyle(ChipStyle(selected: (library.spacePage?.tid ?? tid) == 0))
         ForEach(library.spacePage?.partitions ?? []) { part in
-          Button("\(part.name) \(part.count)") { tid = part.id }.buttonStyle(ChipStyle(selected: tid == part.id))
+          Button("\(part.name) \(part.count)") { tid = part.id }.buttonStyle(ChipStyle(selected: tid == part.id)).help(part.name)
         }
         if library.spacePage?.supportsPartitions == false { Text("分区筛选不可用").font(Theme.Font.caption).foregroundStyle(Theme.tertiaryText(scheme)) }
       }.disabled(library.spacePage?.supportsPartitions == false)
@@ -240,7 +256,7 @@ struct M3UserSpacePage: View {
                       RoundedRectangle(cornerRadius: Theme.Radius.md).fill(Theme.fill(scheme)).padding(.horizontal, 10).offset(y: -8)
                       RoundedRectangle(cornerRadius: Theme.Radius.md).fill(Theme.card(scheme)).padding(.horizontal, 5).offset(y: -4)
                     }
-                    CachedImage(url: collection.cover).aspectRatio(16 / 9, contentMode: .fit).clipShape(RoundedRectangle(cornerRadius: Theme.Radius.md))
+                    GridCover(url: collection.cover).aspectRatio(16 / 9, contentMode: .fit).clipShape(RoundedRectangle(cornerRadius: Theme.Radius.md))
                   }.overlay(alignment: .bottomTrailing) { Text("\(collection.count) \(kind == .season ? "集" : "个视频")").font(Theme.Font.caption2).padding(6).background(Theme.panel(scheme), in: Capsule()).padding(6) }
                     .overlay(alignment: .topLeading) { if kind == .series { Text("系列").font(Theme.Font.caption2).padding(6).background(Theme.panel(scheme), in: Capsule()).padding(6) } }
                   Text(collection.title).font(Theme.Font.headline).lineLimit(2)
@@ -257,7 +273,7 @@ struct M3UserSpacePage: View {
     VStack(alignment: .leading, spacing: 16) {
       Button("‹ 返回合集和系列") { selection.selectedCollection = nil }.buttonStyle(.plain).foregroundStyle(Theme.accentText(scheme))
       HStack(spacing: 16) {
-        CachedImage(url: collection.cover).frame(width: 160, height: 90).clipped().clipShape(RoundedRectangle(cornerRadius: Theme.Radius.sm))
+        Thumbnail(url: collection.cover, width: 160, height: 90).clipped().clipShape(RoundedRectangle(cornerRadius: Theme.Radius.sm))
         VStack(alignment: .leading, spacing: 8) {
           Text(collection.title).font(Theme.Font.title)
           Text("\(collection.kind == .season ? "合集" : "系列") · \(collection.count) 个视频").font(Theme.Font.caption).foregroundStyle(Theme.secondaryText(scheme))
@@ -270,7 +286,7 @@ struct M3UserSpacePage: View {
           Button { model.open(entry) } label: {
             HStack(spacing: 12) {
               Text("\(index + 1)").font(Theme.Font.caption.monospacedDigit()).frame(width: 24)
-              CachedImage(url: entry.cover).frame(width: 96, height: 54).clipped().clipShape(RoundedRectangle(cornerRadius: Theme.Radius.xs))
+              Thumbnail(url: entry.cover, width: 96, height: 54).clipped().clipShape(RoundedRectangle(cornerRadius: Theme.Radius.xs))
               VStack(alignment: .leading, spacing: 5) { Text(entry.title).font(Theme.Font.headline); Text(entry.subtitle).font(Theme.Font.caption).foregroundStyle(Theme.secondaryText(scheme)) }
               Spacer()
               if isPlaying(entry) { Image(systemName: "speaker.wave.2.fill").foregroundStyle(Theme.accentText(scheme)) }
@@ -496,7 +512,7 @@ private struct M3DynamicCard: View {
   private func linkedContent(title: String, cover: URL?, url: URL?) -> some View {
     Button { if let url { model.openLibraryURL(url) } } label: {
       HStack(spacing: 12) {
-        if cover != nil { CachedImage(url: cover).frame(width: 120, height: 76).clipped() }
+        if cover != nil { Thumbnail(url: cover, width: 120, height: 76).clipped() }
         Text(title).font(Theme.Font.body).lineLimit(3)
         Spacer()
         Image(systemName: "arrow.up.right.square")

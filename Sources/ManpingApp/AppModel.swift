@@ -1,7 +1,6 @@
 import AppKit
 import ManpingCore
 import Combine
-import ImageIO
 import SwiftUI
 import VideoToolbox
 import WebKit
@@ -681,12 +680,9 @@ import WebKit
         guard let image = await target.captureFrame() else {
           self?.error = "无法读取当前画面；请在视频开始播放后再截图。"; return
         }
-        let type = (ext == "jpg" ? "public.jpeg" : "public.png") as CFString
-        guard let destination = CGImageDestinationCreateWithURL(url as CFURL, type, 1, nil) else {
+        guard await PlaybackFrameWriter.shared.save(image, to: url, jpeg: ext == "jpg") else {
           self?.error = "无法写入截图文件，请检查保存目录。"; return
         }
-        CGImageDestinationAddImage(destination, image, ext == "jpg" ? [kCGImageDestinationLossyCompressionQuality: 0.92] as CFDictionary : nil)
-        guard CGImageDestinationFinalize(destination) else { self?.error = "无法写入截图文件，请检查保存目录。"; return }
         switch settings.text(.screenshotAction) {
         case "copy":
           NSPasteboard.general.clearContents()
@@ -834,11 +830,11 @@ import WebKit
     overlays = []
     forwardRoutes = []
     self.page = page
-    Task { await refresh() }
+    refreshAfterNavigation()
   }
   func selectPopularTab(_ tab: PopularTab) {
     popularTab = tab
-    Task { await refresh() }
+    refreshAfterNavigation()
   }
   func showSearch() {
     if case .search = currentOverlay {} else { openOverlay(.search("")) }
@@ -864,7 +860,7 @@ import WebKit
     } else {
       openOverlay(.search(term))
     }
-    Task { await refresh() }
+    refreshAfterNavigation()
   }
   func openOverlay(_ route: OverlayRoute) {
     noteNavigation()
@@ -919,7 +915,7 @@ import WebKit
     }
     resumeVisiblePlayback()
     // Returning to retained UGC playback must not restart an engine still awaiting its surface.
-    if !mainShowsPlayer || selected == nil { Task { await refresh() } }
+    if !mainShowsPlayer || selected == nil { refreshAfterNavigation() }
   }
   /// 前进 (⌘]): reopens the route last left with 返回.
   func goForward() {
@@ -931,7 +927,13 @@ import WebKit
     steppingForward = true
     overlays.append(route)
     steppingForward = false
-    Task { await refresh() }
+    refreshAfterNavigation()
+  }
+  private func refreshAfterNavigation() {
+    // Publish the destination and its refresh token in one synchronous navigation action so
+    // a newly mounted page cannot start loading with the previous token.
+    if !mainShowsPlayer { refreshToken &+= 1 }
+    else { Task { await refresh() } }
   }
   func refresh() async {
     // While the main window browses beside the mini or standalone window, it refreshes its page.
@@ -1409,7 +1411,7 @@ import WebKit
           do {
             let comments = try await service.comments(cid: cid, expectedIdentity: expected)
             try await checkCurrentLoad(loadGeneration, expected: expected)
-            player.timeline = DanmakuTimeline(comments: comments)
+            player.replaceDanmaku(comments: comments)
           } catch is CancellationError { return } catch {
             if (try? await checkCurrentLoad(loadGeneration, expected: expected)) != nil {
               player.status = "没能加载弹幕：\(error.localizedDescription)"
@@ -1505,7 +1507,7 @@ import WebKit
     manifest = nil
     selectedStream = nil
     error = nil
-    player.timeline = DanmakuTimeline(comments: [])
+    player.replaceDanmaku(comments: [])
     let loadGeneration = clipGeneration
     let expected = queueLoadIdentity
     loadTask = Task {
@@ -1537,7 +1539,7 @@ import WebKit
         playbackDidLoad(identity: reportIdentity)
         let lines = try await service.comments(cid: part.cid, expectedIdentity: expected)
         try await checkCurrentLoad(loadGeneration, expected: expected)
-        player.timeline = DanmakuTimeline(comments: lines)
+        player.replaceDanmaku(comments: lines)
       } catch is CancellationError {} catch {
         if (try? await checkCurrentLoad(loadGeneration, expected: expected)) != nil { self.error = error.localizedDescription }
       }
@@ -1850,6 +1852,7 @@ import WebKit
     case .fullScreen:
       // The mini window never goes full screen; the standalone window does.
       if compactPlayer { return }
+      if playbackDetached { playbackWindow.applyDisplayMode("fullscreen"); return }
       if let window = player.surface?.window ?? NSApp.mainWindow, !window.styleMask.contains(.fullScreen) { window.toggleFullScreen(nil) }
     case .mainWindow:
       if playbackDetached { refreshPlaybackWindowContent() }
@@ -1892,10 +1895,10 @@ import WebKit
     #if DEBUG
     if debugSuppressPlaybackWindows { return }
     #endif
-    let host = NSHostingView(rootView: DetachedPlaybackContent(model: self))
     playbackWindow.onUserPlaced = { [weak self] in self?.userPlacedPicture() }
     playbackWindow.onFullScreen = { [weak self] in self?.setWindowFullScreen($0, detached: true) }
-    playbackWindow.present(content: host, mainWindow: (NSApp.delegate as? AppDelegate)?.window,
+    playbackWindow.present(content: NSHostingView(rootView: DetachedPlaybackContent(model: self)),
+      mainWindow: (NSApp.delegate as? AppDelegate)?.window,
       hideMain: appSettings.bool(.hideMainOnPlay), displayMode: displayMode) { [weak self] in
         // Closing the standalone window (its close button included) puts the picture back in
         // the main window; a load still pending must not move it again.
@@ -1966,8 +1969,7 @@ import WebKit
     }
   }
   /// The main window is in full screen, or entering it (set before the transition moves the
-  /// frame, so the layout switches first). Leaving keeps it until the frame is back at its
-  /// windowed size (`PlayerFullScreenTransition`).
+  /// frame). Leaving keeps it until AppKit completes the Space transition.
   @Published private(set) var mainWindowFullScreen = false
   /// The same for the standalone playback window.
   @Published private(set) var playbackWindowFullScreen = false
@@ -1977,8 +1979,7 @@ import WebKit
   /// The main window shows the playing page itself (not the placeholder of the mini window or
   /// the standalone window).
   var showsPlayerInMainWindow: Bool { mainShowsPlayer && !playbackElsewhere }
-  /// Called by the windows' full-screen transitions. The layout changes without animation: the
-  /// transition itself moves the window.
+  /// Only AppKit animates the window. Apply the matching SwiftUI layout once.
   func setWindowFullScreen(_ value: Bool, detached: Bool) {
     guard (detached ? playbackWindowFullScreen : mainWindowFullScreen) != value else { return }
     var transaction = Transaction()
@@ -2012,6 +2013,7 @@ import WebKit
       }
       return
     }
+    if playbackDetached { playbackWindow.toggleFullScreen(); return }
     guard let window = player.surface?.window ?? NSApp.mainWindow else { return }
     window.toggleFullScreen(nil)
   }

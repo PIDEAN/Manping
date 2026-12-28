@@ -43,6 +43,45 @@ private struct Offline: AuthTransport {
     else { app.togglePlaybackWindow() }
   }
 
+  func testOrdinaryNavigationPublishesExactlyOneRefreshBeforeReturning() async {
+    let app = model()
+    defer { app.shutdown() }
+
+    func expectRefresh(_ navigate: () -> Void) async {
+      let previous = app.refreshToken
+      navigate()
+      XCTAssertEqual(app.refreshToken, previous &+ 1, "navigation must publish its token synchronously")
+      await settle()
+      XCTAssertEqual(app.refreshToken, previous &+ 1, "no deferred second refresh")
+    }
+
+    for page in AppModel.Page.allCases {
+      await expectRefresh { app.navigate(to: page) }
+      XCTAssertEqual(app.page, page)
+    }
+    for tab in AppModel.PopularTab.allCases {
+      await expectRefresh { app.selectPopularTab(tab) }
+      XCTAssertEqual(app.popularTab, tab)
+    }
+    app.search = "山野"
+    await expectRefresh { app.submitSearch() }
+    XCTAssertEqual(app.currentOverlay, .search("山野"))
+    app.search = "海洋"
+    await expectRefresh { app.submitSearch() }
+    XCTAssertEqual(app.currentOverlay, .search("海洋"))
+
+    let routes: [AppModel.OverlayRoute] = [.search("山野"), .favorites, .viewLater, .history,
+      .userSpace(42), .following(42), .followers(42), .article(42)]
+    for route in routes {
+      app.openOverlay(route)
+      await expectRefresh { app.goBack() }
+      XCTAssertEqual(app.currentOverlay, .search("海洋"))
+      await expectRefresh { app.goForward() }
+      XCTAssertEqual(app.currentOverlay, route)
+      await expectRefresh { app.goBack() }
+    }
+  }
+
   func testBackAndForwardWalkTheOverlayStack() {
     let app = model()
     defer { app.shutdown() }

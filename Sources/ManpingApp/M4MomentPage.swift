@@ -5,6 +5,7 @@ struct M4MomentPage: View {
   @ObservedObject var model: AppModel
   @StateObject private var feed: MomentFeedModel
   @StateObject private var comments: M4CommentModel
+  @State private var sidebarResize = SidebarResizeState()
   @AppStorage("moment.sidebarWidth") private var sidebarWidth = 240.0
   @AppStorage("moment.sidebarHidden") private var sidebarHidden = false
   @State private var commentsPresented = false
@@ -23,8 +24,8 @@ struct M4MomentPage: View {
       if feed.section == .comprehensive && !sidebarHidden {
         VStack(spacing: 0) {
           sidebar
-        }.frame(width: min(400, max(180, sidebarWidth))).transition(.move(edge: .leading).combined(with: .opacity))
-        SidebarResizeHandle(width: $sidebarWidth, range: 180...400)
+        }.frame(width: sidebarResize.displayedWidth(storedWidth: sidebarWidth, range: 180...400)).transition(.move(edge: .leading).combined(with: .opacity))
+        SidebarResizeHandle(width: $sidebarWidth, resize: $sidebarResize, range: 180...400)
       }
       VStack(spacing: 0) {
         results
@@ -80,7 +81,7 @@ struct M4MomentPage: View {
         ForEach(feed.users) { user in
           Button { closeComments(); Task { await feed.selectUser(user.id) } } label: {
             HStack(spacing: 10) {
-              CachedImage(url: user.avatar).frame(width: 24, height: 24).clipShape(Circle())
+              Thumbnail(url: user.avatar, width: 24, height: 24).clipShape(Circle())
               Text(user.name).font(Theme.Font.body).lineLimit(1)
               Spacer(minLength: 4)
               if user.hasUnread && !feed.readUsers.contains(user.id) { Circle().fill(Theme.live).frame(width: 7, height: 7) }

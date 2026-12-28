@@ -113,6 +113,52 @@ final class DanmakuTimelineViewportCacheTests: XCTestCase {
     XCTAssertEqual(cache.timeline.visible(at: 1).map(\.comment.text), ["Replacement"])
   }
 
+  func testConfiguredTimelineMatchesFilterAndSpeedRelayout() {
+    let comments = (0..<100).map { index in
+      DanmakuComment(time: Double(index) / 3, mode: [1, 4, 5][index % 3],
+        text: index % 4 == 0 ? "hidden" : "Line \(index)")
+    }.reversed()
+    let filter = DanmakuFilter(rules: ["hidden"], hideBottom: true)
+    let configured = DanmakuTimeline(comments: Array(comments), lanes: 5, duration: 7, filter: filter, speed: 0.7)
+    var expected = DanmakuTimeline(comments: Array(comments), lanes: 5, duration: 7)
+    expected.setFilter(filter)
+    expected.setSpeed(0.7)
+    XCTAssertEqual(configured.speed, expected.speed)
+    XCTAssertEqual(configured.filter, filter)
+    XCTAssertEqual(configured.count, expected.count)
+    XCTAssertEqual(configured.density(duration: 40), expected.density(duration: 40))
+    for time in stride(from: 0.0, to: 40, by: 0.5) {
+      assertVisible(configured, equals: expected, at: time, speed: 0.7)
+    }
+  }
+
+  func testTimeoutDoesNotRefilterCachedCommentsWhenSpeedOrViewportChanges() {
+    let filter = DanmakuFilter(rules: ["/^(a+)+$/"])
+    var source = DanmakuTimeline(comments: [], filter: filter)
+    var cache = DanmakuTimeline.ViewportCache()
+    cache.update(source: source, scrollingDurationScale: 1.5)
+    let incrementalLayout = cache.timeline.layoutRevision
+    // The first line was blocked before the expression timed out. Its result must not
+    // change when a viewport receives a coalesced append or when lanes are re-laid out.
+    XCTAssertFalse(source.append(DanmakuComment(time: 1, text: "aaaa")))
+    let slow = String(repeating: "a", count: 160) + "!"
+    XCTAssertTrue(source.append(DanmakuComment(time: 2, text: slow)))
+    XCTAssertTrue(source.append(DanmakuComment(time: 3, text: "aaaa")), "timed-out pattern is disabled for future lines")
+    let expected = [slow, "aaaa"]
+    cache.update(source: source, scrollingDurationScale: 1.5)
+    XCTAssertEqual(cache.timeline.layoutRevision, incrementalLayout)
+    XCTAssertEqual(cache.timeline.visible(at: 3).map(\.comment.text), expected)
+    source.setSpeed(0.5)
+    XCTAssertEqual(source.visible(at: 3, speed: 0.5).map(\.comment.text), expected)
+    cache.update(source: source, scrollingDurationScale: 2)
+    XCTAssertEqual(cache.timeline.visible(at: 3, speed: 0.5).map(\.comment.text), expected)
+    // A genuinely changed filter recompiles and evaluates all retained comments again.
+    source.setFilter(DanmakuFilter())
+    XCTAssertEqual(source.visible(at: 3, speed: 0.5).map(\.comment.text), ["aaaa", slow, "aaaa"])
+    cache.update(source: source, scrollingDurationScale: 2)
+    XCTAssertEqual(cache.timeline.visible(at: 3, speed: 0.5).map(\.comment.text), ["aaaa", slow, "aaaa"])
+  }
+
   func test120HzKeepsTheOriginalSourceLayoutAcrossWidthsAndAppends() {
     var source = DanmakuTimeline(comments: [DanmakuComment(time: 0, text: "Native")])
     var cache = DanmakuTimeline.ViewportCache()

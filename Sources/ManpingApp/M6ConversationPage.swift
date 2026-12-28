@@ -39,7 +39,7 @@ struct M6ConversationPage: View {
       VStack(alignment: mine ? .trailing : .leading, spacing: 4) {
         Group {
           switch item.kind {
-          case .image: CachedImage(url: item.image).frame(width: 220, height: 160).clipShape(RoundedRectangle(cornerRadius: Theme.Radius.sm, style: .continuous))
+          case .image: Thumbnail(url: item.image, width: 220, height: 160).clipShape(RoundedRectangle(cornerRadius: Theme.Radius.sm, style: .continuous))
           case .withdrawn: Text("消息已撤回").font(Theme.Font.caption).foregroundStyle(Theme.disabledText(scheme))
           // Original ChatMessageItemViewModel shows NotSupportContent for every other msg_type.
           case .unsupported: Text("不受支持的内容").font(Theme.Font.caption).foregroundStyle(Theme.secondaryText(scheme))

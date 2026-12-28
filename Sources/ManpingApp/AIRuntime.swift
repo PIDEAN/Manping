@@ -15,15 +15,17 @@ struct AITimelineMarks: Equatable {
 /// an answer keeps streaming while another tab is shown.
 @MainActor final class AIRuntime: ObservableObject {
   let presets: AIPresetStore
-  let conversations: AIConversationService?
+  private let conversationService: AIConversationService?
+  var conversations: AIConversationService? { identityReady ? conversationService : nil }
   let configuration: AIConfigurationStore
   let prompts: AIPromptStore
   let service: BiliService
   let fixtures: Bool
   /// `--ui-ai-scene` (fixtures only): which answer the screenshot run shows.
   let scene: String?
-  /// Why the conversation database could not be opened (shown in 设置 › AI).
-  let storeError: String?
+  /// A storage or identity synchronization failure, shown in 设置 › AI.
+  @Published private(set) var storeError: String?
+  private var identityReady: Bool
   /// The first-use note at the top of the panel has been read.
   @Published private(set) var introShown: Bool
   /// Bumped after 清除全部 or an account change; panels reload their threads.
@@ -32,7 +34,6 @@ struct AITimelineMarks: Equatable {
   var lastModel: (provider: AIProvider, modelID: String)?
   private weak var app: AppModel?
   private let coordinator: AIIdentityCoordinator?
-  private var identityFollow: Task<Void, Never>?
   private var identityTask: Task<Void, Never>?
   private var configurationTask: Task<Void, Never>?
   private var purgeTask: Task<Void, Never>?
@@ -49,6 +50,7 @@ struct AITimelineMarks: Equatable {
     configuration = app.aiConfiguration
     prompts = app.aiPrompts
     fixtures = app.usesUIFixtures
+    identityReady = app.usesUIFixtures
     presets = AIPresetStore(fixtures: fixtures)
     #if DEBUG
     let args = ProcessInfo.processInfo.arguments
@@ -60,14 +62,14 @@ struct AITimelineMarks: Equatable {
     #endif
     introShown = fixtures ? scene != "intro" && scene != nil : PerformanceEnvironment.defaults.bool(forKey: Self.introKey)
     if fixtures {
-      conversations = try? AIConversationService.fixture(); coordinator = nil; storeError = nil
+      conversationService = try? AIConversationService.fixture(); coordinator = nil; storeError = nil
     } else {
       do {
         let store = try AIConversationStore(url: AIConversationStore.defaultURL)
-        conversations = .live(service: app.service, rpc: try? app.standardRPCService(), configuration: app.aiConfiguration, store: store)
+        conversationService = .live(service: app.service, rpc: try? app.standardRPCService(), configuration: app.aiConfiguration, store: store)
         coordinator = AIIdentityCoordinator(store: store); storeError = nil
       } catch {
-        conversations = nil; coordinator = nil; storeError = "没能打开 AI 对话数据库，回答不会保存。"
+        conversationService = nil; coordinator = nil; storeError = "没能打开 AI 对话数据库，回答不会保存。"
       }
     }
   }
@@ -77,14 +79,28 @@ struct AITimelineMarks: Equatable {
     guard !started else { return }
     started = true
     if let coordinator {
-      identityFollow = coordinator.follow(service)
-      // Panels reload after the owner switch; applying here too keeps the order (apply is idempotent).
       identityTask = Task { [weak self, service, coordinator] in
+        var synchronizedMid: Int64?
         for await event in await service.identityEvents() {
-          guard !Task.isCancelled else { return }
+          guard !Task.isCancelled, let self else { return }
+          for panel in panels.values { panel.resetThread() }
+          identityReady = false
           let mid = await service.accountMid()
-          try? await coordinator.apply(mid: mid, state: event.state)
-          await self?.identityChanged()
+          do {
+            try await coordinator.apply(mid: mid, state: event.state)
+            guard !Task.isCancelled else { return }
+            identityReady = true
+            storeError = nil
+            for panel in panels.values {
+              if synchronizedMid != mid { panel.question = "" }
+              panel.loadCurrentThread()
+            }
+            synchronizedMid = mid
+          } catch {
+            for panel in panels.values { panel.question = "" }
+            storeError = "账号切换未完成，AI 对话已暂停。"
+          }
+          generation &+= 1
         }
       }
     }
@@ -96,7 +112,7 @@ struct AITimelineMarks: Equatable {
         await self?.configurationChanged()
       }
     }
-    guard !fixtures, let conversations else { return }
+    guard !fixtures, let conversations = conversationService else { return }
     // Turning saving off also stops requests already under way from writing.
     savingObservation = presets.$saveConversations.removeDuplicates().sink { conversations.setSaving($0) }
     retentionObservation = presets.$retentionDays.dropFirst().removeDuplicates().sink { [weak self] _ in
@@ -110,17 +126,13 @@ struct AITimelineMarks: Equatable {
     }
   }
   func shutdown() {
-    identityFollow?.cancel(); identityTask?.cancel(); configurationTask?.cancel(); purgeTask?.cancel()
+    identityTask?.cancel(); configurationTask?.cancel(); purgeTask?.cancel()
     for panel in panels.values { panel.shutdown() }
-    Task { [conversations] in await conversations?.cancelAll() }
+    Task { [conversationService] in await conversationService?.cancelAll() }
   }
   private func purge() {
     let days = presets.retentionDays
-    Task { [conversations] in try? await conversations?.purgeExpired(retentionDays: days) }
-  }
-  private func identityChanged() {
-    generation &+= 1
-    for panel in panels.values { panel.identityChanged() }
+    Task { [conversationService] in try? await conversationService?.purgeExpired(retentionDays: days) }
   }
   private func configurationChanged() {
     for panel in panels.values { panel.configurationChanged() }
@@ -153,9 +165,12 @@ struct AITimelineMarks: Equatable {
   }
   /// 清除全部: stops running answers, deletes every thread and cache, empties open panels.
   func clearAll() async throws {
-    try await conversations?.clear()
+    try await conversationService?.clear()
     generation &+= 1
-    for panel in panels.values { panel.identityChanged() }
+    for panel in panels.values {
+      panel.resetThread()
+      if identityReady { panel.loadCurrentThread() }
+    }
   }
 
   // MARK: Playback

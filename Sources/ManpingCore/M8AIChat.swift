@@ -32,44 +32,68 @@ private final class AIRejectRedirects: NSObject, URLSessionTaskDelegate, @unchec
       ? .performDefaultHandling : .cancelAuthenticationChallenge, nil)
   }
 }
+/// Pulls at most one bounded chunk per consumer demand, without a separate producer queue.
+private actor AIHTTPByteReader {
+  private var iterator: URLSession.AsyncBytes.Iterator
+  private let session: URLSession
+  private var finished = false
+
+  init(bytes: URLSession.AsyncBytes, session: URLSession) {
+    iterator = bytes.makeAsyncIterator()
+    self.session = session
+  }
+
+  deinit { session.invalidateAndCancel() }
+
+  func next() async throws -> Data? {
+    guard !finished else { return nil }
+    var iterator = self.iterator
+    defer { self.iterator = iterator }
+    do {
+      try Task.checkCancellation()
+      var buffer = Data()
+      while let byte = try await iterator.next(isolation: self) {
+        try Task.checkCancellation()
+        buffer.append(byte)
+        if byte == 10 || buffer.count >= 2048 { return buffer }
+      }
+      finished = true
+      session.invalidateAndCancel()
+      return buffer.isEmpty ? nil : buffer
+    } catch {
+      finished = true
+      session.invalidateAndCancel()
+      throw error
+    }
+  }
+}
 public struct AIURLSessionTransport: AIHTTPTransport {
-  public init() {}
+  private let protocolClasses: [AnyClass]?
+  public init() { protocolClasses = nil }
+  /// An offline fixture can supply a URLProtocol while retaining the transport's session policy.
+  init(protocolClasses: [AnyClass]) { self.protocolClasses = protocolClasses }
+
   public func stream(_ request: URLRequest) async throws -> AIHTTPStream {
     let configuration = URLSessionConfiguration.ephemeral
     configuration.urlCache = nil; configuration.httpCookieStorage = nil
     configuration.urlCredentialStorage = nil; configuration.httpShouldSetCookies = false
     configuration.requestCachePolicy = .reloadIgnoringLocalCacheData
     configuration.timeoutIntervalForRequest = 60; configuration.timeoutIntervalForResource = 300
+    if let protocolClasses { configuration.protocolClasses = protocolClasses }
     let session = URLSession(configuration: configuration, delegate: AIRejectRedirects(), delegateQueue: nil)
     do {
       let (bytes, response) = try await session.bytes(for: request)
       guard let response = response as? HTTPURLResponse else {
         session.invalidateAndCancel(); throw AIChatFailure.invalidResponse
       }
-      let chunks = AsyncThrowingStream<Data, Error>(bufferingPolicy: .bufferingOldest(128)) { continuation in
-        let task = Task {
-          do {
-            var buffer = Data()
-            for try await byte in bytes {
-              try Task.checkCancellation()
-              buffer.append(byte)
-              if byte == 10 || buffer.count >= 2048 {
-                switch continuation.yield(buffer) {
-                case .terminated: throw CancellationError()
-                case .dropped: throw AIChatFailure.invalidResponse
-                case .enqueued: break
-                @unknown default: throw AIChatFailure.invalidResponse
-                }
-                buffer.removeAll(keepingCapacity: true)
-              }
-            }
-            if !buffer.isEmpty { continuation.yield(buffer) }
-            continuation.finish()
-          } catch { continuation.finish(throwing: error) }
+      let reader = AIHTTPByteReader(bytes: bytes, session: session)
+      let chunks = AsyncThrowingStream<Data, Error>(unfolding: {
+        try await withTaskCancellationHandler {
+          try await reader.next()
+        } onCancel: {
           session.invalidateAndCancel()
         }
-        continuation.onTermination = { _ in task.cancel(); session.invalidateAndCancel() }
-      }
+      })
       return AIHTTPStream(status: response.statusCode, chunks: chunks, cancel: { session.invalidateAndCancel() })
     } catch { session.invalidateAndCancel(); throw error }
   }

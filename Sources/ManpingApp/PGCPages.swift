@@ -138,7 +138,7 @@ private struct PGCDiscoveryPage: View {
               PosterCard(cover: season.cover, title: season.title, subtitle: season.subtitle,
                 badge: season.badge, score: season.score) { onOpen(season.selection) }
             }
-          }.cardGridContent().padding(Theme.gridPadding)
+          }.cardGridContent(poster: true).padding(Theme.gridPadding)
           if let error = browse.error {
             InlineErrorText(message: error).padding(12)
             Button("重试") { Task { await browse.loadNext() } }.buttonStyle(AppButtonStyle(size: .small))
@@ -179,7 +179,7 @@ struct PosterCard: View {
     Button(action: action) {
       VStack(alignment: .leading, spacing: Theme.cardTitleGap) {
         Color.clear.aspectRatio(3 / 4, contentMode: .fit).frame(maxWidth: .infinity)
-          .overlay { CachedImage(url: cover).allowsHitTesting(false) }
+          .overlay { GridCover(url: cover).allowsHitTesting(false) }
           .overlay(alignment: .topLeading) {
             if let badge, !badge.isEmpty { RecommendBadge(text: badge).padding(8) }
           }

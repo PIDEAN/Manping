@@ -1,0 +1,463 @@
+--- a/video/out/vo_libmpv.c
++++ b/video/out/vo_libmpv.c
+@@ -98,6 +98,16 @@
+     bool need_reconfig;
+     bool need_resize;
+     bool need_reset;
++    // Only the VO can distinguish a dropped redraw of a retained image from
++    // a new frame. The reset boundary travels with VOCTRL_RESET.
++    uint64_t reset_frame_id;
++    bool redraw_pending;
++    bool hidden_reset;
++    // Only an explicit owner change cancels the VO handoff. Reset, uninit
++    // and a new VO may all happen before the next owner's load.
++    enum { HANDOFF_ACTIVE, HANDOFF_RETIRED, HANDOFF_ARMED } handoff;
++    uint64_t retirement;
++    bool paused;
+     bool need_update_external;
+     struct vo *vo;
+
+@@ -140,7 +150,9 @@
+ static void forget_frames(struct mpv_render_context *ctx, bool all)
+ {
+     mp_cond_broadcast(&ctx->video_wait);
++    ctx->redraw_pending = false;
+     if (all) {
++        ctx->reset_frame_id = 0;
+         talloc_free(ctx->cur_frame);
+         ctx->cur_frame = NULL;
+     }
+@@ -333,9 +345,77 @@
+     return atomic_compare_exchange_strong(&ctx->in_use, &prev, true);
+ }
+
+-int mpv_render_context_render(mpv_render_context *ctx, mpv_render_param *params)
+-{
+-    mp_mutex_lock(&ctx->lock);
++// Private control signal, independent of the GL/render and client APIs.
++// The owner pins ctx until all signals have returned. No dispatch, callbacks,
++// frame destruction or waits for presentation are allowed on this path.
++MPV_EXPORT uint64_t manping_mpv_retire_v1(mpv_render_context *ctx, uint64_t lease);
++
++uint64_t manping_mpv_retire_v1(mpv_render_context *ctx, uint64_t lease)
++{
++    mp_mutex_lock(&ctx->lock);
++    if (!lease) {
++        ctx->handoff = HANDOFF_RETIRED;
++        ctx->redraw_pending = false;
++        if (!++ctx->retirement)
++            ctx->retirement++;
++        mp_cond_broadcast(&ctx->video_wait);
++    } else if (ctx->handoff == HANDOFF_RETIRED && lease == ctx->retirement) {
++        // The matched on_load runs before decoding. The old VO may still be
++        // flipping or redrawing a retained image, even with the same format.
++        ctx->handoff = HANDOFF_ARMED;
++    }
++    uint64_t retirement = ctx->retirement;
++    mp_mutex_unlock(&ctx->lock);
++    return retirement;
++}
++
++MPV_EXPORT int manping_mpv_consume_hidden_v1(mpv_render_context *ctx, int paced);
++
++MPV_EXPORT int manping_mpv_render_current_v1(mpv_render_context *ctx,
++                                             mpv_render_param *params,
++                                             double expected_pts);
++
++enum render_mode { RENDER_NORMAL, CONSUME_HIDDEN, RENDER_CURRENT };
++
++static int render_frame(mpv_render_context *ctx, mpv_render_param *params,
++                        enum render_mode mode, bool paced, double expected_pts)
++{
++    mp_mutex_lock(&ctx->lock);
++
++    if (ctx->handoff != HANDOFF_ACTIVE) {
++        mp_mutex_unlock(&ctx->lock);
++        return mode == RENDER_NORMAL ? MPV_ERROR_UNINITIALIZED : 0;
++    }
++
++    // NEXT_FRAME_INFO omits still and can expire before this lock is taken.
++    // Check and reference the same current image in one critical section.
++    // A queued frame always belongs to the normal presentation path.
++    if (mode == RENDER_CURRENT) {
++        struct vo_frame *cur = ctx->cur_frame;
++        if (!ctx->vo || ctx->next_frame || ctx->need_reset || ctx->need_reconfig ||
++            ctx->redraw_pending || !cur || !cur->current || !cur->num_frames ||
++            cur->frame_id <= ctx->reset_frame_id ||
++            (isfinite(expected_pts) && fabs(cur->current->pts - expected_pts) > 0.0001))
++        {
++            mp_mutex_unlock(&ctx->lock);
++            return 0;
++        }
++    }
++    if (mode == CONSUME_HIDDEN) {
++        struct vo_frame *next = ctx->next_frame;
++        if (!ctx->vo || !ctx->cur_frame || !ctx->cur_frame->current ||
++            !next || !next->current || !next->num_frames || !next->frame_id ||
++            next->still || next->redraw || next->display_synced != paced ||
++            (!paced && next->repeat) || ctx->redrawing || ctx->paused ||
++            ctx->need_reset || ctx->need_reconfig || ctx->need_resize ||
++            ctx->need_update_external)
++        {
++            mp_mutex_unlock(&ctx->lock);
++            return 0;
++        }
++        // Invalidate interpolation and cached output even for an identical FBO.
++        ctx->hidden_reset = true;
++    }
+
+     int do_render =
+         !GET_MPV_RENDER_PARAM(params, MPV_RENDER_PARAM_SKIP_RENDERING, int, 0);
+@@ -376,12 +456,15 @@
+         ctx->renderer->fns->update_external(ctx->renderer, ctx->vo);
+     ctx->need_update_external = false;
+
+-    if (ctx->need_reset) {
++    if (ctx->need_reset || (do_render && ctx->hidden_reset)) {
+         ctx->renderer->fns->reset(ctx->renderer);
+-        if (ctx->cur_frame)
++        ctx->hidden_reset = false;
++        if (ctx->need_reset && ctx->cur_frame)
+             ctx->cur_frame->still = true;
+     }
+     ctx->need_reset = false;
++    if (do_render)
++        ctx->redraw_pending = false;
+
+     struct vo_frame *frame = ctx->next_frame;
+     int64_t wait_present_count = ctx->present_count;
+@@ -396,6 +479,11 @@
+         frame = vo_frame_ref(ctx->cur_frame);
+         if (frame)
+             frame->redraw = true;
++        if (mode == RENDER_CURRENT) {
++            // As for a VO screenshot, disable interpolation on the private copy.
++            frame->still = true;
++            frame->repeat = false;
++        }
+         MP_STATS(ctx, "glcb-noframe");
+     }
+     struct vo_frame dummy = {0};
+@@ -413,6 +501,9 @@
+
+     if (frame != &dummy)
+         talloc_free(frame);
++
++    if (mode == RENDER_CURRENT)
++        return err < 0 ? err : 1;
+
+     if (GET_MPV_RENDER_PARAM(params, MPV_RENDER_PARAM_BLOCK_FOR_TARGET_TIME,
+                              int, 1))
+@@ -423,7 +514,37 @@
+         mp_mutex_unlock(&ctx->lock);
+     }
+
+-    return err;
++    return mode == CONSUME_HIDDEN ? 1 : err;
++}
++
++int mpv_render_context_render(mpv_render_context *ctx, mpv_render_param *params)
++{
++    return render_frame(ctx, params, RENDER_NORMAL, false, NAN);
++}
++
++// Optional Manping extension. Never consumes or reports a presentation.
++// A finite PTS is a transient hint while a paused frame reaches the renderer.
++int manping_mpv_render_current_v1(mpv_render_context *ctx, mpv_render_param *params,
++                                  double expected_pts)
++{
++    if (!ctx || !params ||
++        GET_MPV_RENDER_PARAM(params, MPV_RENDER_PARAM_SKIP_RENDERING, int, 0))
++        return MPV_ERROR_INVALID_PARAMETER;
++    return render_frame(ctx, params, RENDER_CURRENT, false, expected_pts);
++}
++
++// Optional Manping extension. A positive result owns exactly one report_swap.
++int manping_mpv_consume_hidden_v1(mpv_render_context *ctx, int paced)
++{
++    if (!ctx || (paced != 0 && paced != 1))
++        return MPV_ERROR_INVALID_PARAMETER;
++    int skip = 1, block = 0;
++    mpv_render_param params[] = {
++        {MPV_RENDER_PARAM_SKIP_RENDERING, &skip},
++        {MPV_RENDER_PARAM_BLOCK_FOR_TARGET_TIME, &block},
++        {0}
++    };
++    return render_frame(ctx, params, CONSUME_HIDDEN, paced, NAN);
+ }
+
+ void mpv_render_context_report_swap(mpv_render_context *ctx)
+@@ -443,7 +564,7 @@
+     mp_dispatch_queue_process(ctx->dispatch, 0);
+
+     mp_mutex_lock(&ctx->lock);
+-    if (ctx->next_frame)
++    if (ctx->handoff == HANDOFF_ACTIVE && (ctx->next_frame || ctx->redraw_pending))
+         res |= MPV_RENDER_UPDATE_FRAME;
+     mp_mutex_unlock(&ctx->lock);
+     return res;
+@@ -466,7 +587,7 @@
+         mpv_render_frame_info *info = param.data;
+         *info = (mpv_render_frame_info){0};
+         struct vo_frame *frame = ctx->next_frame;
+-        if (frame) {
++        if (ctx->handoff == HANDOFF_ACTIVE && frame) {
+             info->flags =
+                 MPV_RENDER_FRAME_INFO_PRESENT |
+                 (frame->redraw ? MPV_RENDER_FRAME_INFO_REDRAW : 0) |
+@@ -492,6 +613,18 @@
+
+     mp_mutex_lock(&ctx->lock);
+     mp_assert(!ctx->next_frame);
++    if (ctx->handoff != HANDOFF_ACTIVE) {
++        // The previous chain reset synchronously reserved a frame ID gap.
++        // VOCTRL_RESET itself may still be queued behind this very draw.
++        if (ctx->handoff != HANDOFF_ARMED || !frame->current ||
++            frame->frame_id <= vo_last_reset_id(vo))
++        {
++            mp_mutex_unlock(&ctx->lock);
++            return VO_TRUE; // paired flip_page will also skip the handoff
++        }
++        ctx->handoff = HANDOFF_ACTIVE;
++    }
++    ctx->redraw_pending = false;
+     ctx->next_frame = vo_frame_ref(frame);
+     ctx->expected_flip_count = ctx->flip_count + 1;
+     ctx->redrawing = frame->redraw || !frame->current;
+@@ -501,18 +634,30 @@
+     return VO_TRUE;
+ }
+
++// Called with ctx->lock held. A dropped frame can be redrawn a second
++// time with redraw=false. Only the frame ID survives both handoffs.
++static bool request_current_redraw(struct mpv_render_context *ctx)
++{
++    struct vo_frame *cur = ctx->cur_frame;
++    ctx->redraw_pending = ctx->handoff == HANDOFF_ACTIVE &&
++                          cur && cur->current && cur->num_frames &&
++                          cur->frame_id > ctx->reset_frame_id;
++    return ctx->redraw_pending;
++}
++
+ static void flip_page(struct vo *vo)
+ {
+     struct vo_priv *p = vo->priv;
+     struct mpv_render_context *ctx = p->ctx;
++    bool notify = false;
+     int64_t until = mp_time_ns() + MP_TIME_MS_TO_NS(200);
+
+     mp_mutex_lock(&ctx->lock);
+
+     // Wait until frame was rendered
+-    while (ctx->next_frame) {
++    while (ctx->handoff == HANDOFF_ACTIVE && ctx->next_frame) {
+         if (mp_cond_timedwait_until(&ctx->video_wait, &ctx->lock, until)) {
+-            if (ctx->next_frame) {
++            if (ctx->handoff == HANDOFF_ACTIVE && ctx->next_frame) {
+                 MP_VERBOSE(vo, "mpv_render_context_render() not being called "
+                            "or stuck.\n");
+                 goto done;
+@@ -524,16 +669,25 @@
+     ctx->present_count += 1;
+     mp_cond_broadcast(&ctx->video_wait);
+
++    if (ctx->handoff != HANDOFF_ACTIVE) {
++        // The VO owns an unconsumed reference. Never promote it to cur_frame,
++        // charge a drop, schedule a redraw or synthesize a swap on cancellation.
++        TA_FREEP(&ctx->next_frame);
++        goto done;
++    }
++
+     if (ctx->redrawing)
+         goto done; // do not block for redrawing
+
+     // Wait until frame was presented
+-    while (ctx->expected_flip_count > ctx->flip_count) {
++    while (ctx->handoff == HANDOFF_ACTIVE && ctx->expected_flip_count > ctx->flip_count) {
+         // mpv_render_report_swap() is declared as optional API.
+         // Assume the user calls it consistently _if_ it's called at all.
+         if (!ctx->flip_count)
+             break;
+         if (mp_cond_timedwait_until(&ctx->video_wait, &ctx->lock, until)) {
++            if (ctx->handoff != HANDOFF_ACTIVE)
++                break;
+             MP_VERBOSE(vo, "mpv_render_report_swap() not being called.\n");
+             goto done;
+         }
+@@ -549,9 +703,12 @@
+         ctx->present_count += 2;
+         mp_cond_signal(&ctx->video_wait);
+         vo_increment_drop_count(vo, 1);
+-    }
+-
+-    mp_mutex_unlock(&ctx->lock);
++        notify = request_current_redraw(ctx);
++    }
++
++    mp_mutex_unlock(&ctx->lock);
++    if (notify)
++        update(ctx);
+ }
+
+ static int query_format(struct vo *vo, int format)
+@@ -602,14 +759,26 @@
+     struct vo_priv *p = vo->priv;
+     struct mpv_render_context *ctx = p->ctx;
+
++    if (request == VOCTRL_PAUSE || request == VOCTRL_RESUME) {
++        mp_mutex_lock(&ctx->lock);
++        ctx->paused = request == VOCTRL_PAUSE;
++        mp_mutex_unlock(&ctx->lock);
++    }
++
+     switch (request) {
+-    case VOCTRL_RESET:
++    case VOCTRL_RESET: {
+         mp_mutex_lock(&ctx->lock);
+         forget_frames(ctx, false);
+         ctx->need_reset = true;
++        ctx->reset_frame_id = *(uint64_t *)data;
++        // render_frame() can run before the VO loop delivers this reset.
++        bool notify = request_current_redraw(ctx);
+         mp_mutex_unlock(&ctx->lock);
++        if (notify)
++            update(ctx);
+         vo->want_redraw = true;
+         return VO_TRUE;
++    }
+     case VOCTRL_PAUSE:
+         vo->want_redraw = true;
+         return VO_TRUE;
+@@ -731,6 +900,7 @@
+
+     mp_mutex_lock(&ctx->lock);
+     ctx->vo = vo;
++    ctx->paused = false;
+     ctx->need_resize = true;
+     ctx->need_update_external = true;
+     mp_mutex_unlock(&ctx->lock);
+--- a/video/out/vo.c
++++ b/video/out/vo.c
+@@ -124,6 +124,10 @@
+     struct mp_dispatch_queue *dispatch;
+     struct dr_helper *dr_helper;
+
++    // Last seek/reset boundary, also readable from a driver holding its own
++    // lock. The VO thread can deliver VOCTRL_RESET later than the next draw.
++    atomic_uint_least64_t last_reset_id;
++
+     // --- The following fields are protected by lock
+     mp_mutex lock;
+     mp_cond wakeup;
+@@ -135,7 +139,7 @@
+     bool hasframe_rendered;
+     bool request_redraw;            // redraw request from player to VO
+     bool want_redraw;               // redraw request from VO to player
+-    bool send_reset;                // send VOCTRL_RESET
++    uint64_t send_reset;            // frame ID boundary for VOCTRL_RESET
+     bool paused;
+     bool visible;
+     bool wakeup_on_done;
+@@ -887,6 +891,16 @@
+     mp_mutex_unlock(&in->lock);
+ }
+
++// Non-blocking counterpart of vo_wait_frame() for paused frame capture.
++bool vo_has_pending_frame(struct vo *vo)
++{
++    struct vo_internal *in = vo->in;
++    mp_mutex_lock(&in->lock);
++    bool pending = in->frame_queued || in->rendering || in->send_reset;
++    mp_mutex_unlock(&in->lock);
++    return pending;
++}
++
+ // If a frame is currently being rendered (or queued), wait until it's done.
+ // Otherwise, return immediately.
+ void vo_wait_frame(struct vo *vo)
+@@ -1171,14 +1185,14 @@
+         }
+         vo->want_redraw = false;
+         bool redraw = in->request_redraw;
+-        bool send_reset = in->send_reset;
+-        in->send_reset = false;
++        uint64_t send_reset = in->send_reset;
++        in->send_reset = 0;
+         bool send_pause = in->paused != vo_paused;
+         vo_paused = in->paused;
+         mp_mutex_unlock(&in->lock);
+
+         if (send_reset)
+-            vo->driver->control(vo, VOCTRL_RESET, NULL);
++            vo->driver->control(vo, VOCTRL_RESET, &send_reset);
+         if (send_pause)
+             vo->driver->control(vo, vo_paused ? VOCTRL_PAUSE : VOCTRL_RESUME, NULL);
+         if (wait_until > now && redraw) {
+@@ -1282,9 +1296,16 @@
+     mp_mutex_lock(&in->lock);
+     forget_frames(vo);
+     reset_vsync_timings(vo);
+-    in->send_reset = true;
++    // forget_frames() reserves an ID gap, even if a prior frame was dropped.
++    in->send_reset = in->current_frame_id;
++    atomic_store_explicit(&in->last_reset_id, in->send_reset, memory_order_relaxed);
+     wakeup_locked(vo);
+     mp_mutex_unlock(&in->lock);
++}
++
++uint64_t vo_last_reset_id(struct vo *vo)
++{
++    return atomic_load_explicit(&vo->in->last_reset_id, memory_order_relaxed);
+ }
+
+ // Whether at least 1 frame was queued or rendered since last seek or reconfig.
+--- a/video/out/vo.h
++++ b/video/out/vo.h
+@@ -55,7 +55,7 @@
+ };
+
+ enum mp_voctrl {
+-    /* signal a device reset seek */
++    /* signal a device reset seek (uint64_t *: last reserved frame ID) */
+     VOCTRL_RESET = 1,
+     /* Handle input and redraw events, called by vo_check_events() */
+     VOCTRL_CHECK_EVENTS,
+@@ -533,6 +533,8 @@
+ bool vo_is_visible(struct vo *vo);
+ void vo_queue_frame(struct vo *vo, struct vo_frame *frame);
+ void vo_wait_frame(struct vo *vo);
++bool vo_has_pending_frame(struct vo *vo);
++uint64_t vo_last_reset_id(struct vo *vo);
+ bool vo_still_displaying(struct vo *vo);
+ void vo_request_wakeup_on_done(struct vo *vo);
+ bool vo_has_frame(struct vo *vo);
+--- a/player/command.c
++++ b/player/command.c
+@@ -1450,6 +1450,19 @@
+     if (!mpctx->playback_initialized)
+         return M_PROPERTY_UNAVAILABLE;
+     return m_property_bool_ro(action, arg, !mpctx->restart_complete);
++}
++
++// A delayed seek can still be queued at the previous PLAYBACK_RESTART.
++// Sample both states on the core thread without changing public "seeking".
++static int mp_property_manping_capture_ready(void *ctx, struct m_property *prop,
++                                              int action, void *arg)
++{
++    MPContext *mpctx = ctx;
++    bool ready = mpctx->playback_initialized && !mpctx->stop_play &&
++                 !mpctx->seek.type && mpctx->restart_complete &&
++                 !mpctx->step_frames && mpctx->video_out &&
++                 !vo_has_pending_frame(mpctx->video_out);
++    return m_property_bool_ro(action, arg, ready);
+ }
+
+ static int mp_property_playback_abort(void *ctx, struct m_property *prop,
+@@ -4394,6 +4407,7 @@
+     {"core-idle", mp_property_core_idle},
+     {"eof-reached", mp_property_eof_reached},
+     {"seeking", mp_property_seeking},
++    {"manping-capture-ready-v1", mp_property_manping_capture_ready},
+     {"playback-abort", mp_property_playback_abort},
+     {"cache-speed", mp_property_cache_speed},
+     {"demuxer-cache-duration", mp_property_demuxer_cache_duration},

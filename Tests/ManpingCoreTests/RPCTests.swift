@@ -86,11 +86,13 @@ private final class RPCTestClock: @unchecked Sendable {
   func advance() { lock.withLock { date = Date(timeIntervalSince1970: 2000) } }
 }
 private actor RPCRejectedRefreshHTTP: AuthTransport {
+  private let paused: Bool
+  init(paused: Bool = true) { self.paused = paused }
   var calls = 0
   private var releaseContinuation: CheckedContinuation<Void, Never>?
   func send(_ request: URLRequest) async throws -> AuthHTTPResponse {
     calls += 1
-    await withCheckedContinuation { releaseContinuation = $0 }
+    if paused { await withCheckedContinuation { releaseContinuation = $0 } }
     return AuthHTTPResponse(
       body: Data(#"{"code":-101}"#.utf8),
       response: HTTPURLResponse(
@@ -537,15 +539,17 @@ final class RPCTests: XCTestCase, @unchecked Sendable {
     XCTAssertFalse(String(describing: logout).contains("fixture-access"))
     let expired = AppToken(
       mid: 42, accessToken: "fixture-access", refreshToken: "fixture-refresh", expiresAt: 1)
-    let stale = try await self.auth(token: expired)
+    let stale = BiliService(transport: RPCRejectedRefreshHTTP(paused: false), credentials: RPCCredentialStore(expired))
+    try await stale.restoreCookies()
     let refreshStream = await stale.identityEvents()
     var refreshIterator = refreshStream.makeAsyncIterator()
     _ = await refreshIterator.next()
+    let rejectionEvent = await nextEvent(refreshStream)
     do {
       _ = try await stale.ensureAppToken()
-      XCTFail("refresh fixture")
-    } catch {}
-    let failed = await refreshIterator.next()
+      XCTFail("Expected the refresh endpoint to reject the token")
+    } catch AuthFailure.rejected(let code) { XCTAssertEqual(code, -101) }
+    let failed = await rejectionEvent.value
     XCTAssertEqual(failed?.state, .needsLogin)
     XCTAssertNil(failed?.mid)
   }

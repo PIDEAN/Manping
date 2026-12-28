@@ -1,6 +1,32 @@
 # 直播互动 UI 场景交接（Unit 3）
 
-本轮未启动 App、未截图、未加载 libmpv 做图，也未执行真实网络／账号写入。以下命令由 Claude 在沙箱外运行；编译、Core 测试与静态检查通过不能替代视觉和键盘验收。
+## 0.1.6 直播工具条
+
+侧栏空间不足时，先收起送礼屏蔽按钮的文字。礼物和样式也能按可用宽度显示为单个图标，继续提供工具提示与辅助功能名称。按钮和弹出面板的锚点保持不变。用离屏 `ImageRenderer` 检查了 180 pt 和 36 pt 两种宽度下的三种标签，按钮内容高度保持 28 pt。没有在真实直播间触发任何交互。
+
+## 2026-12-27 如何检查实际画面
+
+原始检查表里的 `--in-app-snapshot` 可以保留部分侧栏文字，却可能缺失播放器和悬浮面板。本次测试中 `fullscreen` 和 `fullscreen-unknown` 得到了能解码的整张单色图。不能用文件非空或命令退出码判定界面通过。
+
+要核对画面，在原表命令中移除 `--in-app-snapshot`，把 `--ui-quiet` 放进 `--app-args`，保留对应的场景名称。例如下面的命令只检查测试进程自己的窗口。日志若出现 `(in-app snapshot)`，表明没有取得系统合成画面。
+
+```sh
+python3 scripts/live_check.py --fixture --theme dark --window-size 1250 775 \
+  --wait 2.5 --pages live:5000 --app-args='--ui-quiet --ui-live-scene fullscreen-unknown' \
+  --output .build/live-private/fullscreen-unknown-window
+```
+
+同一 Debug 构建已按窗口方式复测 59 个直播场景，未发生快照回退。两张全屏图都显示了提示和控制条，结果未知时还显示核对结果入口。首轮普通特效和主场景在取样时相同，新一轮两者有细微差异。两轮的窄窗与隐藏侧栏均相同。黑色背景上检查的是合成的互动层，没有实播主播画面或触发任何账号操作。其他页面和自动检查范围见 [功能对照清单](Parity.md#窗口逐项复验)。
+
+## 2026-12-26 隔离复测
+
+对下表 59 种场景逐一启动独立进程，两轮都取得窗口图。复查了浅色画面上的交易结果、锁定与可用的礼物来源、高额二次确认、匿名输入、窄栏醒目留言和特效位置。使用合成账号和本地数据，没有实际发言、送礼或参加抽奖。
+
+静默模式使用 `--fixture --app-args='--ui-quiet --ui-live-scene fullscreen-unknown'` 等参数，只捕获测试进程的窗口。全屏样本在原窗口切换到无边框沉浸布局，本机截图 4112 × 2658 像素。这个检查不切换用户当前的桌面空间。常规启动仍按原生方式切换全屏。
+
+`LiveInteractionModelTests.testReturnMonitorIsScopedToTheMountedKeyWindow` 使用两个未置前的 AppKit 窗口和真实类型的 `NSEvent` 调用过滤器。仅确认窗口为关键窗口时拦截 Return 和小键盘 Enter。实体键盘、实际鼠标操作、系统焦点转移仍需人工验证。
+
+## 原始检查表
 
 代码源为 `LiveSessionFixture.scenes`：原 14 个名字完整保留，新增 45 个，共 59 个。所有 UI 场景显式返回展示种子，不会落入默认送礼；未知名称会在启动参数校验时拒绝。只有明确的交易／活动 fixture 在虚构 transport 内产生经契约校验的模拟写入。
 

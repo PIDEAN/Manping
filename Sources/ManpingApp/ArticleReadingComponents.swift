@@ -4,6 +4,11 @@ import SwiftUI
 // Small views for the article reader chrome: reading progress, type size and the floating action rail.
 
 enum ArticleFormat {
+  static let columnWidth: CGFloat = 680
+  /// Leave 12 pt between the centred article and the 52 pt rail, plus a 20 pt outer margin.
+  static func roomForRail(_ size: CGSize) -> Bool {
+    size.width >= columnWidth + 2 * (12 + 52 + 20) && size.height >= 400
+  }
   static let fontSizeKey = "Manping.articleFontSize"
   static let fontSizeRange: ClosedRange<Double> = 14...22
   static let defaultFontSize = 16.0
@@ -58,7 +63,7 @@ struct ArticleFontSizeControl: View {
   }
 }
 
-/// Vertical glass capsule floating over the text: icon over number, accent fill on the active item.
+/// The same actions sit in the header when the reader has no space beside its text column.
 struct ArticleActionRail: View {
   struct Item: Identifiable {
     let id: String
@@ -71,19 +76,23 @@ struct ArticleActionRail: View {
   }
   let items: [Item]
   var busy = false
+  var horizontal = false
   var body: some View {
-    VStack(spacing: 2) {
+    let layout = horizontal ? AnyLayout(HStackLayout(spacing: 2)) : AnyLayout(VStackLayout(spacing: 2))
+    layout {
       ForEach(items) { item in
         Button(action: item.action) {
           VStack(spacing: 3) {
             Image(systemName: item.icon).font(.system(size: 15)).frame(height: 16)
             Text(item.detail ?? item.label).font(Theme.Font.caption2).lineLimit(1).minimumScaleFactor(0.8)
-          }.frame(width: 44).padding(.vertical, 7)
+          }.frame(minWidth: horizontal ? 24 : 44, maxWidth: 44).padding(.vertical, horizontal ? 3 : 7)
+            .contentShape(Rectangle())
         }.buttonStyle(ChromeButtonStyle(selected: item.selected)).disabled(item.disabled)
           .help(item.label).accessibilityLabel(item.label)
+          .accessibilityValue(item.detail ?? "").accessibilityAddTraits(item.selected ? .isSelected : [])
       }
-      if busy { ProgressView().controlSize(.small).padding(.vertical, 6) }
-    }.padding(.vertical, 6).frame(width: 52).floatingGlassPanel()
+      if busy { ProgressView().controlSize(.small).padding(horizontal ? .horizontal : .vertical, 6) }
+    }.padding(horizontal ? .horizontal : .vertical, 6).frame(width: horizontal ? nil : 52).floatingGlassPanel()
       .accessibilityElement(children: .contain).accessibilityLabel("文章操作")
   }
 }

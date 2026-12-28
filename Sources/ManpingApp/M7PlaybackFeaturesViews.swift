@@ -58,45 +58,54 @@ struct PlaybackDanmakuInput: View {
         }
       } label: { Text("Aa").font(.system(size: 12, weight: .semibold)).foregroundStyle(.white.opacity(0.85)) }
         .menuStyle(.button).buttonStyle(.plain).menuIndicator(.hidden).fixedSize().help("弹幕样式")
-      TextField("发一条友善的弹幕", text: $features.input, prompt: Text("发一条友善的弹幕")).labelsHidden()
+        .accessibilityLabel("弹幕样式")
+      TextField("发一条友善的弹幕", text: $features.input,
+        prompt: Text("发一条友善的弹幕").foregroundColor(.white.opacity(0.82))).labelsHidden()
         .textFieldStyle(.plain).font(Theme.Font.caption).foregroundStyle(.white).onSubmit(send).disabled(features.sending)
       Button(action: send) {
         if features.sending { ProgressView().controlSize(.mini) }
         else { Image(systemName: "paperplane.fill").font(.system(size: 11)) }
       }.buttonStyle(.plain).foregroundStyle(.white.opacity(0.85))
         .disabled(features.sending || features.input.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-        .help("发送弹幕")
+        .help("发送弹幕").accessibilityLabel(features.sending ? "正在发送弹幕" : "发送弹幕")
     }.padding(.horizontal, 12).frame(minWidth: 120, maxWidth: 300).frame(height: 30)
-      .background(.white.opacity(0.12), in: Capsule())
-      .overlay(Capsule().strokeBorder(.white.opacity(0.14), lineWidth: 0.5))
+      .background(.black.opacity(0.26), in: Capsule())
+      .overlay(Capsule().strokeBorder(.white.opacity(0.3), lineWidth: 0.5))
       .environment(\.colorScheme, .dark)
   }
 }
 
 /// Chapter list that follows the playhead without re-rendering its parent.
 struct PlaybackChapterList: View {
-  @ObservedObject var clock: PlaybackClock
+  let clock: PlaybackClock
   let chapters: [PlaybackChapter]
   var override: Double? = nil
   let seek: (Double) -> Void
   @Environment(\.colorScheme) private var scheme
-  private var time: Double { override ?? clock.time }
+  @State private var currentID: Int?
   var body: some View {
-    VStack(alignment: .leading, spacing: 8) {
+    LazyVStack(alignment: .leading, spacing: 8) {
       Text("章节").font(Theme.Font.headline)
       ForEach(chapters) { chapter in
-        let nextTime = chapters.first(where: { $0.time > chapter.time })?.time ?? .infinity
+        let selected = currentID == chapter.id
         Button { seek(chapter.time) } label: {
           HStack(spacing: 10) {
-            Text(String(format: "%02d:%02d", Int(chapter.time) / 60, Int(chapter.time) % 60))
+            Text(PlaybackTimeline.format(chapter.time))
               .font(Theme.Font.caption.monospacedDigit()).foregroundStyle(Theme.secondaryText(scheme))
             Text(chapter.title).font(Theme.Font.body).lineLimit(2)
             Spacer(minLength: 0)
-            if time >= chapter.time && time < nextTime { Image(systemName: "play.fill").font(.system(size: 10)).foregroundStyle(Theme.accentText(scheme)) }
+            if selected { Image(systemName: "play.fill").font(.system(size: 10)).foregroundStyle(Theme.accentText(scheme)) }
           }.padding(.horizontal, 10).padding(.vertical, 8).frame(maxWidth: .infinity, alignment: .leading)
-        }.buttonStyle(SidebarRowStyle(selected: time >= chapter.time && time < nextTime))
+        }.buttonStyle(SidebarRowStyle(selected: selected)).accessibilityAddTraits(selected ? .isSelected : [])
       }
     }
+    .onReceive(clock.$time) { updateSelection(override ?? $0) }
+    .onChange(of: override) { _, value in updateSelection(value ?? clock.time) }
+    .onChange(of: chapters) { _, _ in updateSelection(override ?? clock.time) }
+  }
+  private func updateSelection(_ position: Double) {
+    let id = PlaybackChapter.current(chapters, at: position)?.id
+    if id != currentID { currentID = id }
   }
 }
 
@@ -168,10 +177,10 @@ struct NextPlaybackPromptView: View {
 
 /// The panel's first row: track white 22%, buffered white 32%, the played part as a 流光 streak,
 /// a white thumb with an accent halo, chapter ticks, and the danmaku energy curve above.
-/// Hovering (or scrubbing) shows a preview frame with 「time · chapter」. It is the only
-/// panel view observing the clock, so position updates re-render just this row.
+/// Hovering (or scrubbing) shows a preview frame with 「time · chapter」. Position ticks
+/// re-render just this row, and stop while the chrome is hidden.
 struct PlaybackTimeline: View {
-  @ObservedObject var clock: PlaybackClock
+  let clock: PlaybackClock
   let duration: Double
   var override: Double? = nil
   var enabled = true
@@ -216,10 +225,15 @@ struct PlaybackTimeline: View {
   private var total: Double { max(1, duration) }
 
   var body: some View {
-    let time = override ?? clock.time
+    PlayerChromeClockReader(clock: clock, override: override) { time in
+      timeline(at: time)
+    }
+  }
+
+  private func timeline(at time: Double) -> some View {
     let fraction = displayedFraction(time: time)
-    let buffered = clamp((time + max(0, bufferedAhead())) / total)
-    VStack(spacing: 0) {
+    let buffered = Self.clamp((time + max(0, bufferedAhead())) / total)
+    return VStack(spacing: 0) {
       energyCurve.frame(height: Self.curveHeight)
       ZStack(alignment: .leading) {
         // One bar per chapter with a gap between them, as on Bilibili; the hovered chapter brightens.
@@ -255,11 +269,11 @@ struct PlaybackTimeline: View {
         .onChanged { value in
           guard enabled else { return }
           if scrub == nil { scrubbing(true) }
-          scrub = clamp(value.location.x / trackWidth)
+          scrub = Self.clamp(value.location.x / trackWidth)
         }
         .onEnded { value in
           guard enabled else { return }
-          var target = clamp(value.location.x / trackWidth)
+          var target = Self.clamp(value.location.x / trackWidth)
           // A click (not a drag) within 6 pt of an AI mark jumps exactly to the cited time.
           if abs(value.translation.width) < 3, let mark = markerFractions.min(by: { abs($0 - target) < abs($1 - target) }),
             abs(mark - target) * trackWidth <= 6 { target = mark }
@@ -267,12 +281,7 @@ struct PlaybackTimeline: View {
           scrubbing(false)
           seek(target * total)
         })
-      .onContinuousHover { phase in
-        switch phase {
-        case .active(let point): hoverFraction = clamp(point.x / trackWidth)
-        case .ended: hoverFraction = PlaybackTimeline.debugHover
-        }
-      }
+      .onContinuousHover(perform: hoverHandler(width: $trackWidth, fraction: $hoverFraction))
     }
     .overlay(alignment: .topLeading) { hoverPreview }
     #if DEBUG
@@ -288,12 +297,24 @@ struct PlaybackTimeline: View {
     }
   }
 
-  private func clamp(_ value: Double) -> Double { min(1, max(0, value.isFinite ? value : 0)) }
+  // SwiftUI can retain the hover responder beyond the page. Keep only the two live bindings.
+  func hoverHandler(width: Binding<CGFloat>, fraction: Binding<Double?>) -> (HoverPhase) -> Void {
+    { phase in
+      switch phase {
+      case .active(let point): fraction.wrappedValue = Self.clamp(point.x / width.wrappedValue)
+      case .ended: fraction.wrappedValue = Self.debugHover
+      }
+    }
+  }
+
+  private static func clamp(_ value: Double) -> Double {
+    min(1, max(0, value.isFinite ? value : 0))
+  }
 
   private func displayedFraction(time: Double) -> Double {
     if let scrub { return scrub }
     if let landed, Date().timeIntervalSince(landedAt) < 1, abs(landed * total - time) > 1 { return landed }
-    return clamp(time / total)
+    return Self.clamp(time / total)
   }
 
   private var markerFractions: [Double] {
@@ -327,7 +348,7 @@ struct PlaybackTimeline: View {
   /// video has them.
   @ViewBuilder private var hoverPreview: some View {
     if enabled, duration > 0, let fraction = scrub ?? hoverFraction {
-      let target = clamp(fraction) * duration
+      let target = Self.clamp(fraction) * duration
       let title = chapterTitle(at: target)
       VStack(spacing: 6) {
         if let preview {
@@ -355,7 +376,7 @@ struct PlaybackTimeline: View {
       // track, 4pt above it. Explicit alignment guides are not used: SwiftUI drops them for
       // content inside this `if`, which pinned the preview to the panel's bottom-left corner.
       .onGeometryChange(for: CGSize.self) { $0.size } action: { previewSize = $0 }
-      .offset(x: min(max(0, trackWidth * CGFloat(clamp(fraction)) - previewSize.width / 2), max(0, trackWidth - previewSize.width)),
+      .offset(x: min(max(0, trackWidth * CGFloat(Self.clamp(fraction)) - previewSize.width / 2), max(0, trackWidth - previewSize.width)),
         y: -(previewSize.height + 4))
       .opacity(previewSize == .zero ? 0 : 1)
       // Measured afresh each time it appears, so it never shows for a frame at an old size.
@@ -370,8 +391,8 @@ struct PlaybackTimeline: View {
   }
 
   static func format(_ seconds: Double) -> String {
-    let value = max(0, Int(seconds.isFinite ? seconds : 0))
-    return value >= 3600 ? String(format: "%d:%02d:%02d", value / 3600, value / 60 % 60, value % 60)
+    let value = seconds > 0 && seconds < Double(Int.max) ? Int(seconds) : 0
+    return value >= 3600 ? String(format: "%lld:%02d:%02d", Int64(value / 3600), value / 60 % 60, value % 60)
       : String(format: "%02d:%02d", value / 60, value % 60)
   }
 }
@@ -394,14 +415,20 @@ struct ChapterSegments: Shape {
 
 /// 「章节 · 当前章节 ›」 after the time readout; opens the chapter list to jump between chapters.
 struct PlayerChapterButton: View {
-  @ObservedObject var clock: PlaybackClock
+  let clock: PlaybackClock
   let chapters: [PlaybackChapter]
   var override: Double? = nil
   @Binding var shown: Bool
   let seek: (Double) -> Void
   var body: some View {
-    let title = (PlaybackChapter.current(chapters, at: override ?? clock.time) ?? chapters.first)?.title ?? ""
-    Button { shown.toggle() } label: {
+    PlayerChromeClockReader(clock: clock, override: override) { time in
+      chapterButton(at: time)
+    }
+  }
+
+  private func chapterButton(at time: Double) -> some View {
+    let title = (PlaybackChapter.current(chapters, at: time) ?? chapters.first)?.title ?? ""
+    return Button { shown.toggle() } label: {
       HStack(spacing: 5) {
         Text("章节").foregroundStyle(.white.opacity(0.6))
         Text(title).lineLimit(1).truncationMode(.tail)
@@ -421,15 +448,17 @@ struct PlayerChapterButton: View {
 
 /// The 3pt 流光 line along the bottom edge while the controls are hidden (设置 › 底部进度条).
 struct PlaybackProgressBar: View {
-  @ObservedObject var clock: PlaybackClock
+  let clock: PlaybackClock
   let duration: Double
   var override: Double? = nil
   var body: some View {
-    let value = min(max(0, override ?? clock.time), max(1, duration)) / max(1, duration)
-    ZStack(alignment: .leading) {
-      Rectangle().fill(.white.opacity(0.16))
-      StreakFill(progress: value.isFinite ? value : 0)
-    }.frame(height: 3).allowsHitTesting(false).accessibilityHidden(true)
+    PlayerChromeClockReader(clock: clock, override: override) { time in
+      let value = min(max(0, time), max(1, duration)) / max(1, duration)
+      ZStack(alignment: .leading) {
+        Rectangle().fill(.white.opacity(0.16))
+        StreakFill(progress: value.isFinite ? value : 0)
+      }.frame(height: 3).allowsHitTesting(false).accessibilityHidden(true)
+    }
   }
 }
 
@@ -449,7 +478,7 @@ struct VideoShotFrame: View {
     }
     .task(id: frame?.sheet) {
       guard let url = frame?.sheet, sheet?.url != url,
-        let image = try? await ImageCache.shared.imageForReader(for: url) else { return }
+        let image = try? await ImageCache.shared.imageForReader(for: url, maxPixelSize: nil) else { return }
       sheet = (url, image)
     }
   }

@@ -83,7 +83,7 @@ struct LiveRichChatRow: View {
             medal: line.medal, guardLevel: line.guardLevel, user: line.user, own: line.isOwn,
             reply: line.reply["reply_uname"].string ?? line.reply["uname"].string))
         if let url = line.roomEmote["url"].string.flatMap(URL.init(string:)) {
-          CachedImage(url: url).frame(width: 120, height: 76).accessibilityLabel(line.text)
+          Thumbnail(url: url, width: 120, height: 76).accessibilityLabel(line.text)
         }
       }.frame(maxWidth: .infinity, alignment: .leading)
     }
@@ -126,11 +126,11 @@ struct LiveSuperChatStrip: View {
                 selected = message
               } label: {
                 VStack(alignment: .leading, spacing: 5) {
-                  HStack {
+                  HStack(spacing: 3) {
                     Text("¥\(message.price)").bold()
-                    Spacer()
-                    Text(remaining(message, now: time.date)).monospacedDigit()
-                  }
+                    Spacer(minLength: 0)
+                    Text(remaining(message, now: time.date)).monospacedDigit().fixedSize()
+                  }.lineLimit(1)
                   Text(message.user).lineLimit(1)
                   GeometryReader { geometry in
                     Capsule().fill(.white.opacity(0.28)).overlay(alignment: .leading) {
@@ -138,7 +138,11 @@ struct LiveSuperChatStrip: View {
                         width: geometry.size.width * progress(message, now: time.date))
                     }
                   }.frame(height: 2)
-                }.font(Theme.Font.caption2).foregroundStyle(.white).padding(9).frame(width: 112)
+                }.font(Theme.Font.caption2).foregroundStyle(.white).padding(9)
+                  .containerRelativeFrame(.horizontal) { width, _ in
+                    // Three whole cards between the strip's two insets and two gaps.
+                    min(112, max(94, floor((width - 2 * 12 - 2 * 7) / 3)))
+                  }
                   .background(
                     superChatColor(message.price),
                     in: RoundedRectangle(cornerRadius: Theme.Radius.sm))

@@ -20,7 +20,11 @@ private final class M6MessageCredentials: AuthCredentialStore, @unchecked Sendab
 private actor M6MessageTransport: AuthTransport {
   private(set) var requests: [URLRequest] = []
   private let refreshing: Bool
-  init(refreshing: Bool = false) { self.refreshing = refreshing }
+  private let filteredPages: [String: Int64]
+  init(refreshing: Bool = false, filteredPages: [String: Int64] = [:]) {
+    self.refreshing = refreshing
+    self.filteredPages = filteredPages
+  }
   func send(_ request: URLRequest) async throws -> AuthHTTPResponse {
     requests.append(request)
     let parameters = messageFields(request)
@@ -29,6 +33,9 @@ private actor M6MessageTransport: AuthTransport {
       body = Data(#"{"code":0,"data":{"mid":123,"access_token":"fixture-message-new-access","refresh_token":"fixture-message-new-refresh","expires_in":86400,"cookie_info":{"cookies":[{"name":"SESSDATA","value":"fixture-message-new-cookie","expires":9999999999},{"name":"bili_jct","value":"fixture-message-new-csrf","expires":9999999999},{"name":"DedeUserID","value":"123","expires":9999999999}]}}}"#.utf8)
     } else if request.url?.path == "/x/web-interface/nav" {
       body = Data(#"{"code":-101,"data":{"wbi_img":{"img_url":"https://fixture.invalid/7cd084941338484aae1ad9425b84077c.png","sub_url":"https://fixture.invalid/4932caff0ff746eab6f01bf08b70ac45.png"}}}"#.utf8)
+    } else if request.url?.lastPathComponent == "get_sessions", let cursor = filteredPages[parameters["end_ts"] ?? ""] {
+      let page: [String: Any] = ["session_list": [["system_msg_type": 1, "session_ts": cursor]], "has_more": 1]
+      body = try JSONSerialization.data(withJSONObject: ["code": 0, "data": page])
     } else {
       body = M6MessageFixture.response(path: request.url!.path, parameters: parameters) ?? Data(#"{"code":-404}"#.utf8)
     }
@@ -114,6 +121,22 @@ final class M6MessageTests: XCTestCase, @unchecked Sendable {
     XCTAssertTrue(fresh)
     let restored = await service.authSnapshot()
     XCTAssertNotEqual(restored.state, .needsLogin)
+  }
+  func testChatSessionsAdvancesPastFilteredPagesAndStopsOnRepeatedCursor() async throws {
+    for stalled in [false, true] {
+      var pages: [String: Int64] = ["0": 90, "90": 80]
+      if stalled { pages["80"] = 80 }
+      let transport = M6MessageTransport(filteredPages: pages)
+      let service = BiliService(transport: transport, credentials: M6MessageCredentials())
+      try await service.restoreCookies()
+      let page = try await service.chatSessions()
+      XCTAssertEqual(page.sessions.count, stalled ? 0 : 4)
+      XCTAssertFalse(page.hasMore)
+      let requests = await transport.requests
+      XCTAssertEqual(requests.filter { $0.url?.lastPathComponent == "get_sessions" }
+        .compactMap { messageFields($0)["end_ts"] }, ["0", "90", "80"])
+      XCTAssertEqual(requests.filter { $0.url?.lastPathComponent == "cards" }.count, stalled ? 0 : 1)
+    }
   }
   func testReadRequestsUseSDKContractsAndNeverAcknowledgeOrPOST() async throws {
     let transport = M6MessageTransport()

@@ -58,7 +58,7 @@ import ManpingCore
   private var hiddenActivities: Set<String> = []
   @Published private(set) var result: ResultCard?
   @Published private(set) var pending: [LiveGiftConfirmation] = []
-  @Published private(set) var paidLockedNotice = false
+  @Published private var sawPaidLock = false
   @Published private(set) var effects = LiveEffectQueue()
   @Published private(set) var activity: LiveActivity?
   @Published private(set) var activityTitle = ""
@@ -79,6 +79,7 @@ import ManpingCore
   private var draftTask: Task<Void, Never>?
   private var poll: Task<Void, Never>?
   private var observation: AnyCancellable?
+  private let preferences: any PreferencesStore
   private let fixturePolicySource: LiveGiftPolicySource?
   private var clickGate = LiveGiftClickGate()
   private var settingsRevision: UInt64 = 0
@@ -88,7 +89,6 @@ import ManpingCore
   private var giftTicketNonce: UUID?
   private var activityReads = LiveActivitySnapshot()
   @Published private(set) var moderation = LiveModerationState()
-  private var sawPaidLock = false
   /// Bumped by every medal operation; a user/medal read applies only if no newer operation began.
   private var medalRevision: UInt64 = 0
   /// A medal change and its follow-up read are in flight; further medal clicks wait for it.
@@ -96,18 +96,21 @@ import ManpingCore
 
   init(
     session: LiveInteractionSession, fixtures: Bool, gate: LiveMutationGate,
-    fixturePolicySource: LiveGiftPolicySource? = nil
+    fixturePolicySource: LiveGiftPolicySource? = nil, preferences: any PreferencesStore = PerformanceEnvironment.defaults
   ) {
     self.session = session
     self.fixtures = fixtures
     self.gate = gate
     self.fixturePolicySource = fixturePolicySource
-    settings = MacSettings.load(from: PerformanceEnvironment.defaults)
+    self.preferences = preferences
+    settings = MacSettings.load(from: preferences)
     observation = NotificationCenter.default.publisher(for: UserDefaults.didChangeNotification)
       .sink { [weak self] _ in self?.reloadSettings() }
   }
   var pinned: Bool { detailShown || focused || composeShown || panel != nil || quote != nil }
   var canInteract: Bool { context?.accountMid != nil && context?.identity.state != .needsLogin }
+  var paidGiftsLocked: Bool { !bagTab && !settings.bool(.liveAllowPaidGifts) }
+  var paidLockedNotice: Bool { paidGiftsLocked && sawPaidLock }
   var limit: Int? { user?.danmakuLength }
   var balance: Int64? { user?.raw["wallet"]["gold"].int64.flatMap { $0 >= 0 ? $0 : nil } }
   var gift: LiveGift? { gifts.first { $0.id == selectedGift } }
@@ -172,6 +175,7 @@ import ManpingCore
     user = nil
     roomLikes = nil
     gifts = []
+    sawPaidLock = false
     bag = []
     emotes = []
     medals = []
@@ -187,13 +191,14 @@ import ManpingCore
     pending = LivePendingGiftStore.shared.pending
   }
   func reloadSettings() {
-    let next = MacSettings.load(from: PerformanceEnvironment.defaults)
+    let next = MacSettings.load(from: preferences)
     let changed = next.liveGiftPolicy() != settings.liveGiftPolicy()
     settings = next
     updateFixturePolicy()
     effects.update(next.liveEffective)
     if !next.liveEffective.giftMessages, panel == .gifts { panel = nil }
     if changed {
+      sawPaidLock = false
       settingsRevision &+= 1
       invalidateQuote()
     }
@@ -321,9 +326,8 @@ import ManpingCore
   func select(_ gift: LiveGift, bag: LiveBagItem? = nil) {
     selectedGift = gift.id
     selectedBag = bag?.bagID
-    if bag == nil && !settings.bool(.liveAllowPaidGifts) && !sawPaidLock {
+    if bag == nil && paidGiftsLocked && !sawPaidLock {
       sawPaidLock = true
-      paidLockedNotice = true
     }
   }
   func prepareGift() {
@@ -334,8 +338,8 @@ import ManpingCore
       status = "请先选择背包里的礼物"
       return
     }
-    if !bagTab && !settings.bool(.liveAllowPaidGifts) {
-      paidLockedNotice = true
+    if paidGiftsLocked {
+      sawPaidLock = true
       return
     }
     guard gate.allows(bagTab ? .sendBag : .sendGold) else {
@@ -640,25 +644,26 @@ import ManpingCore
     }
     let color = await session.danmakuColor
     guard current(captured) else { return }
-    appliedColor = color
+    if appliedColor != color { appliedColor = color }
     let mode = await session.danmakuMode
     guard current(captured) else { return }
-    appliedMode = mode
+    if appliedMode != mode { appliedMode = mode }
     let moderation = await session.moderation
     guard current(captured) else { return }
-    self.moderation = moderation
+    if self.moderation != moderation { self.moderation = moderation }
     let pause = await session.pausedUntil
     guard current(captured) else { return }
-    pausedUntil = pause
+    if pausedUntil != pause { pausedUntil = pause }
     let store = await session.superChats
     guard current(captured) else { return }
-    superChats = store.active(now: Date().timeIntervalSince1970)
+    let activeChats = store.active(now: Date().timeIntervalSince1970)
+    if superChats != activeChats { superChats = activeChats }
     let records = await session.pendingGifts()
     guard current(captured) else { return }
-    pending = records
+    if pending != records { pending = records }
     let failure = await session.lastLikeFailure
     guard current(captured) else { return }
-    if let failure { status = failure }
+    if let failure, status != failure { status = failure }
   }
   static func message(_ error: Error) -> String {
     if case LiveRouteError.mutationClosed = error { return "此互动暂未开放，请在浏览器中打开直播间" }

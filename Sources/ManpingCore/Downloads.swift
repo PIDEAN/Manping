@@ -38,41 +38,80 @@ public final class DownloadStore {
     else { throw BiliError.dependency("无法打开下载记录数据库") }
     try execute("CREATE TABLE IF NOT EXISTS tasks (id TEXT PRIMARY KEY, payload BLOB NOT NULL)")
     // A process crash leaves transfer/merge incomplete; recover as interrupted, never complete.
-    for var record in try records()
-    where ["downloading", "merging", "queued"].contains(record.state) {
-      record.state = "interrupted"
-      record.error = "上次运行中断，可重新下载"
-      try save(record)
+    var interrupted = try records().filter { ["downloading", "merging", "queued"].contains($0.state) }
+    for index in interrupted.indices {
+      interrupted[index].state = "interrupted"
+      interrupted[index].error = "上次运行中断，可重新下载"
     }
+    try saveBatch(interrupted)
   }
   deinit { sqlite3_close(db) }
   private func execute(_ sql: String) throws {
     guard sqlite3_exec(db, sql, nil, nil, nil) == SQLITE_OK else {
-      throw BiliError.dependency("下载记录数据库结构异常")
+      throw BiliError.dependency("下载记录数据库操作失败")
     }
   }
   public func save(_ record: DownloadRecord) throws {
+    try saveBatch([record])
+  }
+  /// One prepared statement and one disk commit for a series or a startup recovery.
+  public func saveBatch(_ records: [DownloadRecord]) throws {
+    guard !records.isEmpty else { return }
     lock.lock()
     defer { lock.unlock() }
-    let data = try JSONEncoder().encode(record)
     var statement: OpaquePointer?
+    // Keep insertion order stable across progress and state changes. REPLACE assigns a new rowid.
     guard
       sqlite3_prepare_v2(
-        db, "INSERT OR REPLACE INTO tasks(id,payload) VALUES(?,?)", -1, &statement, nil)
+        db, "INSERT INTO tasks(id,payload) VALUES(?,?) ON CONFLICT(id) DO UPDATE SET payload=excluded.payload",
+        -1, &statement, nil)
         == SQLITE_OK
     else { throw BiliError.dependency("下载记录数据库准备失败") }
     defer { sqlite3_finalize(statement) }
     let transient = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
-    guard sqlite3_bind_text(statement, 1, record.id, -1, transient) == SQLITE_OK else {
-      throw BiliError.dependency("下载记录数据库写入参数失败")
-    }
-    let status = data.withUnsafeBytes {
-      sqlite3_bind_blob(statement, 2, $0.baseAddress, Int32(data.count), transient)
-    }
-    guard status == SQLITE_OK, sqlite3_step(statement) == SQLITE_DONE else {
-      throw BiliError.dependency("下载记录保存失败")
+    let encoder = JSONEncoder()
+    let grouped = records.count > 1
+    if grouped { try execute("BEGIN IMMEDIATE") }
+    do {
+      for record in records {
+        let data = try encoder.encode(record)
+        guard sqlite3_reset(statement) == SQLITE_OK,
+          sqlite3_bind_text(statement, 1, record.id, -1, transient) == SQLITE_OK,
+          let count = Int32(exactly: data.count)
+        else { throw BiliError.dependency("下载记录数据库写入参数失败") }
+        let status = data.withUnsafeBytes {
+          sqlite3_bind_blob(statement, 2, $0.baseAddress, count, transient)
+        }
+        guard status == SQLITE_OK, sqlite3_step(statement) == SQLITE_DONE else {
+          throw BiliError.dependency("下载记录保存失败")
+        }
+      }
+      if grouped { try execute("COMMIT") }
+    } catch {
+      if grouped { try? execute("ROLLBACK") }
+      throw error
     }
   }
+  /// A stale confirmation must never remove an attempt that resumed or completed meanwhile.
+  public func removeStopped(id: String) throws {
+    lock.lock()
+    defer { lock.unlock() }
+    let sql = """
+        DELETE FROM tasks WHERE id = ?1
+          AND json_extract(CAST(payload AS TEXT), '$.id') = ?1
+          AND json_extract(CAST(payload AS TEXT), '$.state') IN ('failed', 'cancelled', 'interrupted')
+      """
+    var statement: OpaquePointer?
+    guard !id.isEmpty, !id.utf8.contains(0),
+      sqlite3_prepare_v2(db, sql, -1, &statement, nil) == SQLITE_OK
+    else { throw BiliError.dependency("下载记录数据库准备失败") }
+    defer { sqlite3_finalize(statement) }
+    let transient = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
+    guard sqlite3_bind_text(statement, 1, id, -1, transient) == SQLITE_OK,
+      sqlite3_step(statement) == SQLITE_DONE, sqlite3_changes(db) == 1
+    else { throw BiliError.dependency("无法移除下载记录，请刷新后重试。") }
+  }
+
   public func records() throws -> [DownloadRecord] {
     lock.lock()
     defer { lock.unlock() }
@@ -83,6 +122,7 @@ public final class DownloadStore {
     else { throw BiliError.dependency("下载记录查询失败") }
     defer { sqlite3_finalize(statement) }
     var result: [DownloadRecord] = []
+    let decoder = JSONDecoder()
     while true {
       let status = sqlite3_step(statement)
       if status == SQLITE_DONE { break }
@@ -90,7 +130,7 @@ public final class DownloadStore {
         throw BiliError.dependency("下载记录读取失败")
       }
       result.append(
-        try JSONDecoder().decode(
+        try decoder.decode(
           DownloadRecord.self,
           from: Data(bytes: blob, count: Int(sqlite3_column_bytes(statement, 0)))))
     }
@@ -103,6 +143,9 @@ public struct DownloadResumeMetadata: Codable, Equatable, Sendable {
   public var lastModified: String?
   public var totalBytes: Int64?
   public var identity: String?
+  // Present only after a transfer has successfully completed and the file has been closed.
+  // Older sidecars decode with nil and must still follow the usual HTTP validation path.
+  var completed: Bool?
   public init(etag: String? = nil, lastModified: String? = nil, totalBytes: Int64? = nil, identity: String? = nil) {
     self.etag = etag; self.lastModified = lastModified; self.totalBytes = totalBytes; self.identity = identity
   }
@@ -135,6 +178,7 @@ private final class ResumableTransfer: NSObject, URLSessionDataDelegate, @unchec
   private let metadataURL: URL
   private let progress: @Sendable (Double) -> Void
   private let configuration: URLSessionConfiguration
+  private let recordsCompletion: Bool
   private let lock = NSLock()
   private var task: URLSessionDataTask?
   private var cancelled = false
@@ -148,7 +192,8 @@ private final class ResumableTransfer: NSObject, URLSessionDataDelegate, @unchec
   private var expectedResponseBytes: Int64?
   private var alreadyComplete = false
   init(destination: URL, metadataURL: URL, offset: Int64, metadata: DownloadResumeMetadata,
-       configuration: URLSessionConfiguration, progress: @escaping @Sendable (Double) -> Void) {
+       configuration: URLSessionConfiguration, recordsCompletion: Bool, progress: @escaping @Sendable (Double) -> Void) {
+    self.recordsCompletion = recordsCompletion
     self.destination = destination; self.metadataURL = metadataURL; self.offset = offset
     self.metadata = metadata; self.configuration = configuration; self.progress = progress
   }
@@ -269,7 +314,19 @@ private final class ResumableTransfer: NSObject, URLSessionDataDelegate, @unchec
       }
     }
     if let resultError { continuation?.resume(throwing: resultError) }
-    else { progress(1); continuation?.resume(returning: destination) }
+    else {
+      // A retry can reuse a proven complete media stream without an unnecessary Range request.
+      // Leave the ordinary sidecar in place if the optional completion write fails.
+      if recordsCompletion, metadata.validator != nil,
+        let total = metadata.totalBytes, total > 0,
+        let attributes = try? FileManager.default.attributesOfItem(atPath: destination.path),
+        attributes[.type] as? FileAttributeType == .typeRegular,
+        (attributes[.size] as? NSNumber)?.int64Value == total {
+        metadata.completed = true
+        try? JSONEncoder().encode(metadata).write(to: metadataURL, options: .atomic)
+      }
+      progress(1); continuation?.resume(returning: destination)
+    }
     continuation = nil
     session.finishTasksAndInvalidate()
   }
@@ -355,6 +412,19 @@ public enum DownloadWorker {
         offset = 0
         metadata = DownloadResumeMetadata(identity: identity)
       }
+      if let identity, !identity.isEmpty, metadata.identity == identity, metadata.completed == true,
+        metadata.validator != nil, attributes?[.type] as? FileAttributeType == .typeRegular,
+        offset > 0, metadata.totalBytes == offset {
+        progress(1)
+        return destination
+      }
+      if metadata.completed == true {
+        // Invalidate an unusable completion record before changing any bytes. A failed retry
+        // must not leave a stale marker that could be mistaken for a successful transfer.
+        metadata.completed = nil
+        do { try JSONEncoder().encode(metadata).write(to: sidecar, options: .atomic) }
+        catch { throw DownloadFailure.disk("重置下载完成记录", error) }
+      }
       if offset > 0, metadata.validator == nil {
         do { try FileManager.default.removeItem(at: destination) }
         catch { throw DownloadFailure.disk("重置下载", error) }
@@ -374,7 +444,8 @@ public enum DownloadWorker {
       config.timeoutIntervalForRequest = 30; config.timeoutIntervalForResource = 3600
       do {
         return try await ResumableTransfer(destination: destination, metadataURL: sidecar, offset: offset,
-                                          metadata: metadata, configuration: config, progress: progress).start(request: request)
+                                          metadata: metadata, configuration: config,
+                                          recordsCompletion: identity?.isEmpty == false, progress: progress).start(request: request)
       } catch TransferControl.restart where attempt == 0 {
         do {
           if FileManager.default.fileExists(atPath: destination.path) { try FileManager.default.removeItem(at: destination) }

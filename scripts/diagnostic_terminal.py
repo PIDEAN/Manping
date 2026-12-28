@@ -21,8 +21,11 @@ def terminal_outcome(samples, fault_start, budget):
             continue
         elapsed = float(sample['elapsed_s'])
         terminal_at = float(sample.get('terminal_elapsed_s', -1))
-        if terminal_at < 0 or terminal_at > elapsed:
+        observed = float(sample.get('observed_elapsed_s', -1))
+        if not all(map(math.isfinite, (elapsed, terminal_at, observed))) or not 0 <= terminal_at <= elapsed:
+            # Reject corrupt timing evidence without putting NaN/Infinity in the JSON summary.
             valid = False
+            continue
         if entered is None:
             entered = terminal_at
         elif terminal_at != entered:
@@ -33,13 +36,12 @@ def terminal_outcome(samples, fault_start, budget):
         raw_activity = (sample.get('raw_advancing') != '0'
                         or sample.get('raw_render_advancing') != '0'
                         or sample.get('raw_engine_advancing') != '0')
-        observed = float(sample.get('observed_elapsed_s', -1))
         origin_counts = tuple(int(sample.get(key, -1)) for key in ('origin_requests', 'origin_bytes'))
         quiet = (not raw_activity and sample['error'] == 'present'
                  and sample['buffering'] == '0' and sample['advancing'] == '0'
                  and sample.get('engine_idle') == '1'
                  and int(sample.get('origin_active_requests', -1)) == 0
-                 and min(origin_counts) >= 0 and math.isfinite(observed) and observed >= 0
+                 and min(origin_counts) >= 0 and observed >= 0
                  and int(sample['relay_inflight']) == 0
                  and int(sample['relay_connections']) == 0)
         if settled_index is not None and (not quiet or origin_counts != settled_counts):

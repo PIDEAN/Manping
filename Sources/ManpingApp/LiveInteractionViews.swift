@@ -25,7 +25,7 @@ struct LiveComposer: View {
         }.font(Theme.Font.caption).foregroundStyle(Theme.accentText(scheme))
       }
       HStack(spacing: 6) {
-        if !compact {
+        if !compact && interaction.canInteract {
           Button {
             interaction.panel = .medals
           } label: {
@@ -60,7 +60,7 @@ struct LiveComposer: View {
             .onDisappear { if interaction.panel == .medals { interaction.panel = nil } }
         }
         TextField(
-          interaction.canInteract ? "发一条友善的弹幕" : "登录后发弹幕、送礼物",
+          interaction.canInteract ? "发一条友善的弹幕" : "登录后发弹幕",
           text: Binding(
             get: { interaction.draft.text }, set: interaction.setText)
         )
@@ -90,35 +90,33 @@ struct LiveComposer: View {
       if !compact {
         if let message = interaction.composerMessage {
           HStack(alignment: .top) {
-            Text(message).font(Theme.Font.caption2).fixedSize(horizontal: false, vertical: true)
-            if !interaction.canInteract { Button("登录", action: login).buttonStyle(.link) }
-          }.foregroundStyle(Theme.secondaryText(scheme))
+            Text(message).font(Theme.Font.caption2).foregroundStyle(Theme.secondaryText(scheme))
+              .fixedSize(horizontal: false, vertical: true)
+            if !interaction.canInteract {
+              Button("登录", action: login).buttonStyle(.link).foregroundStyle(Theme.accentText(scheme))
+            }
+          }
         }
-        HStack(spacing: 5) {
+        let hidingGifts = settings.values.bool(.liveHideGifting)
+        let filterTitle = hidingGifts ? "已屏蔽送礼" : "屏蔽送礼"
+        LiveComposerToolbar {
           if interaction.settings.liveEffective.giftMessages {
             toolbarPill("礼物", "gift") { interaction.open(.gifts, from: "sidebar-gifts") }.demoAnchor("live.gifts")
               .modifier(LivePanelPopover(panel: .gifts, anchor: "sidebar-gifts", model: giftModel, interaction: interaction))
           }
-          LiveLikeButton(interaction: interaction, compact: false)
+          LiveLikeButton(interaction: interaction, compact: false).layoutPriority(1)
           toolbarPill("样式", "textformat") { interaction.open(.style, from: "sidebar-style") }
             .modifier(LivePanelPopover(panel: .style, anchor: "sidebar-style", model: nil, interaction: interaction))
-          Spacer(minLength: 0)
+        } filter: {
           Button {
             settings.set(.liveHideGifting, .bool(!settings.values.bool(.liveHideGifting)))
           } label: {
-            Label(
-              settings.values.bool(.liveHideGifting) ? "已屏蔽送礼" : "屏蔽送礼", systemImage: "gift.slash"
-            )
-            .font(Theme.Font.caption2).padding(.horizontal, 7).frame(height: 28)
-            .background(
-              settings.values.bool(.liveHideGifting)
-                ? Theme.accent.opacity(0.18) : Theme.fill(scheme),
-              in: Capsule()
-            )
-            .overlay(Capsule().strokeBorder(Theme.separator(scheme), lineWidth: 0.5))
-          }.buttonStyle(.plain).foregroundStyle(
-            settings.values.bool(.liveHideGifting)
-              ? Theme.accentText(scheme) : Theme.tertiaryText(scheme))
+            LiveComposerActionLabel(title: filterTitle, icon: "gift.slash")
+              .background(hidingGifts ? Theme.accent.opacity(0.18) : Theme.fill(scheme), in: Capsule())
+              .overlay(Capsule().strokeBorder(Theme.separator(scheme), lineWidth: 0.5))
+          }.buttonStyle(.plain)
+            .foregroundStyle(hidingGifts ? Theme.accentText(scheme) : Theme.tertiaryText(scheme))
+            .help(filterTitle).accessibilityLabel(filterTitle)
         }
       }
     }.padding(compact ? 0 : 12).background(compact ? Color.clear : Theme.panel(scheme))
@@ -132,24 +130,55 @@ struct LiveComposer: View {
     -> some View
   {
     Button(action: action) {
-      HStack(spacing: 4) {
-        if icon == "textformat" {
-          Text("Aa").font(.system(size: 11, weight: .medium))
-        } else {
-          Image(systemName: icon)
-        }
-        Text(title)
-      }.font(Theme.Font.caption2)
-        .padding(.horizontal, 8).frame(height: 28)
+      LiveComposerActionLabel(title: title, icon: icon)
         .background(Theme.fill(scheme), in: Capsule())
         .overlay(Capsule().strokeBorder(Theme.separator(scheme), lineWidth: 0.5))
     }.buttonStyle(.plain).foregroundStyle(Theme.secondaryText(scheme))
+      .accessibilityLabel(title).help(title)
   }
   private func action(_ title: String, _ icon: String, _ action: @escaping () -> Void) -> some View
   {
     Button(action: action) { Image(systemName: icon).frame(width: 24, height: 24) }
       .buttonStyle(.plain).help(title).accessibilityLabel(title).foregroundStyle(
         Theme.secondaryText(scheme))
+  }
+}
+
+struct LiveComposerToolbar<Actions: View, Filter: View>: View {
+  @ViewBuilder let actions: Actions
+  @ViewBuilder let filter: Filter
+
+  var body: some View {
+    HStack(spacing: 5) {
+      actions
+      // Reserve space for the filter title before distributing free space.
+      Spacer(minLength: 0).layoutPriority(-2)
+      filter.layoutPriority(-1)
+    }
+  }
+}
+
+/// Adapt only the label, so the button and its popover anchor keep their identity.
+struct LiveComposerActionLabel: View {
+  let title: String
+  let icon: String
+  @ViewBuilder private var symbol: some View {
+    if icon == "textformat" {
+      Text("Aa").font(.system(size: 11, weight: .medium))
+    } else {
+      Image(systemName: icon)
+    }
+  }
+  var body: some View {
+    ViewThatFits(in: .horizontal) {
+      HStack(spacing: 4) {
+        symbol
+        Text(title)
+      }.fixedSize()
+      symbol.frame(minWidth: 14)
+    }
+    .font(Theme.Font.caption2).lineLimit(1)
+    .padding(.horizontal, 8).frame(height: 28)
   }
 }
 
@@ -172,7 +201,7 @@ struct LiveLikeButton: View {
         if interaction.likes > 0 {
           Text("+\(interaction.likes)").font(Theme.Font.caption2).contentTransition(.numericText())
         }
-      }.padding(.horizontal, compact ? 0 : 8).frame(minWidth: 24, minHeight: compact ? 24 : 28)
+      }.lineLimit(1).padding(.horizontal, compact ? 0 : 8).frame(minWidth: 24, minHeight: compact ? 24 : 28)
         .background(compact ? Color.clear : Theme.fill(scheme), in: Capsule())
         .overlay(Capsule().strokeBorder(compact ? .clear : Theme.separator(scheme), lineWidth: 0.5))
     }.buttonStyle(.plain).foregroundStyle(Theme.live).help("点赞").accessibilityLabel("点赞").demoAnchor("live.like")
@@ -215,6 +244,7 @@ struct LivePanelContent: View {
   let panel: LiveInteractionModel.Panel
   let model: AppModel?
   @ObservedObject var interaction: LiveInteractionModel
+  @Environment(\.colorScheme) private var scheme
   var body: some View {
     Group {
       switch panel {
@@ -224,6 +254,7 @@ struct LivePanelContent: View {
       case .medals: EmptyView()
       }
     }.padding(16).frame(width: panel == .gifts ? 420 : 340)
+      .background(Theme.panel(scheme).opacity(0.86), in: RoundedRectangle(cornerRadius: Theme.Radius.lg))
       .floatingGlassPanel(radius: Theme.Radius.lg)
   }
 }
@@ -268,10 +299,6 @@ private struct LiveGiftPanel: View {
       if interaction.paidLockedNotice {
         HStack(alignment: .top) {
           Label("付费礼物已锁定。需要在设置中允许送付费礼物。", systemImage: "lock.fill")
-          Button("打开设置") {
-            interaction.panel = nil
-            model.openSettings(.live)
-          }
         }.font(Theme.Font.caption).padding(10).background(
           Theme.highlight.opacity(0.12), in: RoundedRectangle(cornerRadius: Theme.Radius.sm))
       }
@@ -301,21 +328,21 @@ private struct LiveGiftPanel: View {
           Text("暂未取得本房间礼物").font(Theme.Font.caption).padding()
         }
       }.frame(height: 210)
-      HStack(spacing: 6) {
+      FlowLayout(spacing: 6) {
         Text("数量").font(Theme.Font.caption)
+          .frame(height: Theme.compactControlHeight)
         ForEach(quantities, id: \.self) { count in
           Button(String(count)) { interaction.quantity = String(count) }.buttonStyle(
             AppButtonStyle(size: .small))
         }
-        TextField("自定义", text: $interaction.quantity).textFieldStyle(.roundedBorder).frame(
-          width: 64
-        ).help("自定义正整数数量")
+        TextField("自定义", text: $interaction.quantity).textFieldStyle(AppTextFieldStyle(height: Theme.compactControlHeight))
+          .frame(width: 66).help("自定义正整数数量").accessibilityLabel("自定义礼物数量")
       }
       HStack {
         VStack(alignment: .leading, spacing: 4) {
           if let total = interaction.selectedTotal {
             Text("合计 \(LiveMoney.batteries(total)) 电池").font(Theme.Font.headline).foregroundStyle(
-              Theme.highlight)
+              Theme.warning(scheme))
             Text(
               "约 ¥\(LiveMoney.yuan(total)) · 余额 \(interaction.balance.map { LiveMoney.batteries($0) + " 电池" } ?? "未知")"
             ).font(Theme.Font.caption).foregroundStyle(.secondary)
@@ -324,12 +351,19 @@ private struct LiveGiftPanel: View {
           }
         }
         Spacer()
-        Button("核对并送出…") { interaction.prepareGift() }.buttonStyle(
-          AppButtonStyle(role: .primary, size: .small)
-        )
-        .disabled(
-          interaction.gift == nil || interaction.selectedTotal == nil
-            || (interaction.bagTab && interaction.bagItem == nil))
+        if interaction.paidGiftsLocked {
+          Button {
+            interaction.panel = nil
+            model.openSettings(.live)
+          } label: {
+            Label("已锁定 · 打开设置", systemImage: "lock.fill")
+          }.buttonStyle(AppButtonStyle(size: .small)).help("在直播设置中管理付费礼物")
+        } else {
+          Button("核对并送出…") { interaction.prepareGift() }
+            .buttonStyle(AppButtonStyle(role: .primary, size: .small))
+            .disabled(interaction.gift == nil || interaction.selectedTotal == nil
+              || (interaction.bagTab && interaction.bagItem == nil))
+        }
       }
       if let status = interaction.status {
         Text(status).font(Theme.Font.caption).foregroundStyle(.secondary)
@@ -359,7 +393,7 @@ private struct LiveGiftPanel: View {
     } label: {
       VStack(spacing: 5) {
         if let image = gift.imageURL {
-          CachedImage(url: image).frame(width: 44, height: 44)
+          Thumbnail(url: image, width: 44, height: 44)
         } else {
           Image(systemName: "gift.fill").font(.system(size: 28)).foregroundStyle(Theme.highlight)
             .frame(height: 44)
@@ -369,17 +403,18 @@ private struct LiveGiftPanel: View {
           Text("×\(bag.count)").font(Theme.Font.caption2)
           Text(
             bag.expiresAt.map {
-              Date(timeIntervalSince1970: Double($0)).formatted(date: .abbreviated, time: .omitted)
+              Date(timeIntervalSince1970: Double($0)).formatted(date: .numeric, time: .omitted)
                 + " 到期"
             } ?? "永久"
           )
-          .font(.system(size: 9)).foregroundStyle(.secondary).lineLimit(1)
+          .font(.system(size: 10)).foregroundStyle(Theme.secondaryText(scheme)).lineLimit(2)
+          .multilineTextAlignment(.center).fixedSize(horizontal: false, vertical: true)
         } else {
           Label(
             "\(LiveMoney.batteries(gift.price)) 电池", systemImage: locked ? "lock.fill" : "bolt.fill"
           ).font(.system(size: 10))
         }
-      }.frame(maxWidth: .infinity).padding(6).opacity(locked ? 0.5 : 1)
+      }.frame(maxWidth: .infinity).padding(6)
         .background(
           selected ? Theme.accent.opacity(0.14) : Theme.fill(scheme),
           in: RoundedRectangle(cornerRadius: Theme.Radius.sm)
@@ -406,12 +441,14 @@ private struct LiveEmotePanel: View {
               if let token = emote["emoticon_unique"].string { interaction.setEmote(token) }
             } label: {
               VStack(spacing: 3) {
-                CachedImage(url: emote["url"].string.flatMap(URL.init(string:))).frame(
-                  width: 34, height: 34)
-                Text(allowed ? (emote["emoji"].string ?? "表情") : "需满足身份条件").font(.system(size: 9))
-                  .lineLimit(2)
-                if !allowed { Image(systemName: "lock.fill").font(.system(size: 9)) }
-              }.opacity(allowed ? 1 : 0.45)
+                Thumbnail(url: emote["url"].string.flatMap(URL.init(string:)), width: 34, height: 34)
+                  .opacity(allowed ? 1 : 0.55)
+                if allowed {
+                  Text(emote["emoji"].string ?? "表情").font(.system(size: 10)).lineLimit(2)
+                } else {
+                  Label("受限", systemImage: "lock.fill").font(.system(size: 10)).lineLimit(1)
+                }
+              }
             }.buttonStyle(.plain).disabled(!allowed).help(allowed ? "插入表情" : "当前账号未满足此表情的使用条件")
           }
         }
@@ -510,13 +547,13 @@ private struct LiveGiftConfirmationView: View {
   var body: some View {
     VStack(alignment: .leading, spacing: 18) {
       Label("确认送出礼物", systemImage: "gift").font(Theme.Font.title)
-      Text(
+      Text(verbatim:
         "收款主播 \(interaction.quoteAnchorName) · UID \(quote.context.anchorID) · 直播间 \(quote.context.roomID)"
       ).font(Theme.Font.body)
       Text("\(interaction.quoteGiftName) ×\(quote.quantity)")
         .font(Theme.Font.headline)
       Text("合计 \(LiveMoney.batteries(quote.total)) 电池 · 约 ¥\(LiveMoney.yuan(quote.total))")
-        .foregroundStyle(Theme.highlight).font(Theme.Font.section)
+        .foregroundStyle(Theme.warning(scheme)).font(Theme.Font.section)
       LabeledContent(
         "当前余额", value: interaction.balance.map { LiveMoney.batteries($0) + " 电池" } ?? "未知")
       LabeledContent(
@@ -542,32 +579,41 @@ private struct LiveGiftConfirmationView: View {
         } label: {
           Text("送出 \(LiveMoney.batteries(quote.total)) 电池")
             .font(Theme.Font.headline).padding(.horizontal, 18).frame(height: 34)
-            .foregroundStyle(
-              highValue && !extraConfirmed ? liveColor(0x9c8a66) : liveColor(0x2a1600)
-            )
-            .background(
-              highValue && !extraConfirmed ? liveColor(0x4a3a1c) : Theme.highlight, in: Capsule())
-        }.buttonStyle(.plain).disabled(highValue && !extraConfirmed)
+        }.buttonStyle(GiftConfirmButtonStyle()).disabled(highValue && !extraConfirmed)
       }
     }.padding(24).frame(width: 450).background(ConfirmationEnterShield().frame(width: 0, height: 0))
   }
 }
 
+private struct GiftConfirmButtonStyle: ButtonStyle {
+  @Environment(\.colorScheme) private var scheme
+  @Environment(\.isEnabled) private var isEnabled
+
+  func makeBody(configuration: Configuration) -> some View {
+    configuration.label
+      .foregroundStyle(isEnabled ? Theme.onHighlight : Theme.secondaryText(scheme))
+      .background(isEnabled ? Theme.highlight : Theme.fillPressed(scheme), in: Capsule())
+      .opacity(configuration.isPressed ? 0.8 : 1)
+  }
+}
+
 /// Local monitor exists only while the sheet's view is mounted and only swallows its own window.
-private struct ConfirmationEnterShield: NSViewRepresentable {
+struct ConfirmationEnterShield: NSViewRepresentable {
   final class Shield: NSView {
-    var monitor: Any?
+    private(set) var monitor: Any?
     override func viewDidMoveToWindow() {
       super.viewDidMoveToWindow()
       removeMonitor()
       guard window != nil else { return }
       monitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
         guard let self else { return event }
-        let same =
-          event.window != nil && event.window === self.window && self.window?.isKeyWindow == true
-        return LiveConfirmationKeyboardPolicy.suppress(
-          keyCode: event.keyCode, inConfirmationWindow: same) ? nil : event
+        return self.filterKeyDown(event)
       }
+    }
+    func filterKeyDown(_ event: NSEvent) -> NSEvent? {
+      let same = event.window != nil && event.window === window && window?.isKeyWindow == true
+      return LiveConfirmationKeyboardPolicy.suppress(
+        keyCode: event.keyCode, inConfirmationWindow: same) ? nil : event
     }
     func removeMonitor() {
       if let monitor { NSEvent.removeMonitor(monitor) }

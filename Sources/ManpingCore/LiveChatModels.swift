@@ -1,4 +1,5 @@
 import BiliProtocol
+import CoreFoundation
 import Foundation
 import SwiftProtobuf
 
@@ -210,11 +211,58 @@ public struct LiveChatReducer: Sendable {
 
 extension LiveChatPacket {
   static func value(_ object: Any?) -> LiveJSON {
-    guard let object, JSONSerialization.isValidJSONObject([object]),
-      let raw = try? JSONSerialization.data(withJSONObject: [object]),
-      let value = try? JSONDecoder().decode([LiveJSON].self, from: raw).first
-    else { return .null }
-    return value
+    guard let object else { return .null }
+    return jsonValue(object, depth: 1) ?? .null
+  }
+
+  // A nil conversion means malformed input, distinct from a valid JSON null. Propagate
+  // failure through containers rather than changing an invalid child into a JSON null.
+  private static func jsonValue(_ object: Any, depth: Int) -> LiveJSON? {
+    // The old validation included an enclosing array and accepted at most 510 nested
+    // containers around a leaf before the 512-level JSON limit.
+    guard depth < 512 else { return nil }
+    if object is NSNull { return .null }
+    if let string = object as? String { return .string(string) }
+    if let number = object as? NSNumber {
+      // NSNumber's Boolean bridge also accepts numeric 0 and 1; only CFBoolean is JSON bool.
+      if CFGetTypeID(number) == CFBooleanGetTypeID() { return .bool(number.boolValue) }
+      let double = number.doubleValue
+      guard double.isFinite else { return nil }
+      // Foundation's serialized decimal spelling can affect Int64 decoding beyond the
+      // exact Double integer range, or differ from NSDecimalNumber.doubleValue.
+      // Preserve the legacy behavior only for those exceptional scalar values.
+      let floating = CFNumberIsFloatType(number)
+      if number is NSDecimalNumber || (floating && abs(double) >= 0x1p53) {
+        guard let raw = try? JSONSerialization.data(withJSONObject: [number]),
+          let decoded = try? JSONDecoder().decode([LiveJSON].self, from: raw).first
+        else { return nil }
+        return decoded
+      }
+      // Keep signed/unsigned integers exact before consulting Double (large IDs can
+      // exceed its 53-bit mantissa). Whole-valued floating numbers decode as Int64 too.
+      if !floating, let integer = Int64(exactly: number) { return .integer(integer) }
+      if let integer = Int64(exactly: double) { return .integer(integer) }
+      return .number(double)
+    }
+    if let array = object as? [Any] {
+      var result: [LiveJSON] = []
+      result.reserveCapacity(array.count)
+      for item in array {
+        guard let converted = jsonValue(item, depth: depth + 1) else { return nil }
+        result.append(converted)
+      }
+      return .array(result)
+    }
+    if let dictionary = object as? [String: Any] {
+      var result: [String: LiveJSON] = [:]
+      result.reserveCapacity(dictionary.count)
+      for (key, item) in dictionary {
+        guard let converted = jsonValue(item, depth: depth + 1) else { return nil }
+        result[key] = converted
+      }
+      return .object(result)
+    }
+    return nil
   }
   static func giftV2(_ base64: String) -> [LiveChatEvent] {
     // Local resource limits, not protocol guarantees. Schema fixed to blivedm/models/pb.py

@@ -26,8 +26,9 @@ FAKE_MPV = r'''
 #include <stdlib.h>
 #include <string.h>
 #include <stdint.h>
-static int mode, initialized, destroyed, sets, reads, ordering_error;
-void fake_reset(int value) { mode=value; initialized=destroyed=sets=reads=ordering_error=0; }
+static int mode, initialized, destroyed, sets, reads, hooks, ordering_error;
+void fake_reset(int value) { mode=value; initialized=destroyed=sets=reads=hooks=ordering_error=0; }
+int fake_hooks(void) { return hooks; }
 int fake_destroyed(void) { return destroyed; }
 int fake_initialized(void) { return initialized; }
 int fake_sets(void) { return sets; }
@@ -62,7 +63,16 @@ int mpv_command_node(void *h,void *a,void *b) { return 0; }
 int mpv_command(void *h,const char *const *args) { return 0; }
 void *mpv_wait_event(void *h,double timeout) { return NULL; }
 int mpv_request_log_messages(void *h,const char *level) { return 0; }
+int mpv_hook_add(void *h,uint64_t id,const char *name,int priority) {
+    hooks++;
+    if(!initialized || id!=(uint64_t)hooks || priority!=0 ||
+       strcmp(name,hooks==1?"on_load":"on_before_start_file")!=0) ordering_error++;
+    return mode==7+hooks?-1:0;
+}
+int mpv_hook_continue(void *h,uint64_t id) { return 0; }
 void mpv_free_node_contents(void *node) {}
+typedef struct { int type; void *data; } fake_render_param;
+int mpv_render_context_get_info(void *ctx,fake_render_param param) { return -1; }
 uint64_t mpv_render_context_update(void *ctx) { return 0; }
 void mpv_render_context_set_update_callback(void *ctx,void *callback,void *data) {}
 int mpv_render_context_create(void **ctx,void *h,void *params) { return 0; }
@@ -76,12 +86,31 @@ def clean_environment():
     return {key: value for key, value in os.environ.items() if not key.startswith('MANPING_')}
 
 
+def playback_events_passed(status, stdout):
+    """Every C scenario must report once. Its position in main() is not part of the contract."""
+    expected = {
+        'queued seek', 'load IDs', 'optional retirement', 'optional render wakeup',
+        'current readback', 'paused startup FBO', 'startup redraw strict flags', 'offscreen FBO',
+    }
+    lines = stdout.splitlines()
+    if status != 0 or len(lines) != len(expected):
+        return False
+    observed = set()
+    for line in lines:
+        name, separator, detail = line.partition(', ')
+        if not separator or not detail.strip() or not name.startswith('PASS '):
+            return False
+        observed.add(name.removeprefix('PASS '))
+    return observed == expected
+
+
 def self_test(output):
-    """Exercise the production constructor's pre-init and post-init failure branches."""
+    """Exercise the real constructor and playback hooks with deterministic mpv callbacks."""
     fake_source = output / 'fake-mpv.c'
     fake_source.write_text(FAKE_MPV)
     fake_library = output / 'libfake-mpv.dylib'
     bridge_library = output / 'libbridge-under-test.dylib'
+    playback_events = output / 'playback-events'
     env = clean_environment()
     commands = [
         ['xcrun', 'clang', '-dynamiclib', '-Wl,-install_name,@rpath/libfake-mpv.dylib',
@@ -89,6 +118,9 @@ def self_test(output):
         ['xcrun', 'clang', '-dynamiclib', '-I', str(ROOT / 'Sources/CMpv/include'),
          '-Wl,-install_name,@rpath/libbridge-under-test.dylib',
          str(ROOT / 'Sources/CMpv/bridge.c'), '-framework', 'OpenGL', '-o', str(bridge_library)],
+        ['xcrun', 'clang', '-UNDEBUG', '-I', str(ROOT / 'Sources/CMpv/include'),
+         '-I', str(ROOT / 'Sources/CMpv'), str(ROOT / 'scripts/fixtures/playback_events.c'),
+         '-framework', 'OpenGL', '-o', str(playback_events)],
     ]
     for index, command in enumerate(commands):
         result = subprocess.run(command, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
@@ -102,18 +134,24 @@ def self_test(output):
     bridge.bili_mpv_isolation_mask.argtypes = [ctypes.c_void_p]
     bridge.bili_mpv_isolation_mask.restype = ctypes.c_int
     bridge.bili_mpv_destroy.argtypes = [ctypes.c_void_p]
+    bridge.bili_mpv_destroy.restype = None
     cases = []
-    for mode in range(8):
+    for mode in range(10):
         fake.fake_reset(mode)
         message = ctypes.create_string_buffer(256)
         handle = bridge.bili_mpv_create(os.fsencode(fake_library), 1, message, len(message))
         if mode == 0:
-            assert handle and bridge.bili_mpv_isolation_mask(handle) == 7
+            assert handle, message.value
+            assert bridge.bili_mpv_isolation_mask(handle) == 7
             assert fake.fake_sets() == 3 and fake.fake_reads() == 3
+            assert fake.fake_hooks() == 2
             bridge.bili_mpv_destroy(handle)
         else:
             assert not handle and fake.fake_destroyed() == 1
             assert fake.fake_initialized() == (0 if mode <= 3 else 1)
+            if mode in (8, 9):
+                assert message.value.startswith(b'Playback intent hook:')
+                assert fake.fake_hooks() == mode - 7 and fake.fake_reads() == 0
         assert fake.fake_ordering_error() == 0 and fake.fake_destroyed() == 1
         cases.append({'mode': mode, 'result': 'PASS'})
     # Ordinary mode must not add option requirements or post-init reads to custom libraries.
@@ -122,12 +160,19 @@ def self_test(output):
     handle = bridge.bili_mpv_create(os.fsencode(fake_library), 0, message, len(message))
     assert handle and bridge.bili_mpv_isolation_mask(handle) == 0
     assert fake.fake_sets() == 0 and fake.fake_reads() == 0
+    assert fake.fake_hooks() == 1 and fake.fake_ordering_error() == 0
     bridge.bili_mpv_destroy(handle)
     assert fake.fake_destroyed() == 1
     cases.append({'mode': 'production_without_isolation_options', 'result': 'PASS'})
+    events = subprocess.run([str(playback_events)], env=env, stdout=subprocess.PIPE,
+                            stderr=subprocess.STDOUT, text=True, timeout=10)
+    (output / 'playback-events.log').write_text(scrub(events.stdout))
+    if not playback_events_passed(events.returncode, events.stdout):
+        raise RuntimeError('Incomplete or failed playback event checks; inspect playback-events.log')
+    cases.append({'mode': 'playback_events', 'result': 'PASS'})
     report = {'result': 'PASS', 'cases': cases, 'scope': 'real bridge; fake mpv API; no media or external helpers'}
     (output / 'summary.json').write_text(json.dumps(report, indent=2) + '\n')
-    print('media isolation Cbridge self-test: PASS (9 cases)', flush=True)
+    print(f'media isolation Cbridge self-test: PASS ({len(cases)} cases)', flush=True)
     return report
 
 

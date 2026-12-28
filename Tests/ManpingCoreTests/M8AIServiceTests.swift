@@ -1,3 +1,4 @@
+import CSQLite
 import Foundation
 import XCTest
 @testable import ManpingCore
@@ -6,17 +7,20 @@ import XCTest
 private final class AIRecordingBackends: AIBackendFactory, @unchecked Sendable {
   private let lock = NSLock()
   private var recorded: [(AIConversationRequest, AIRequestBudget?)] = []
+  private var factoryCount = 0
   let model: AIModel
   let answer: @Sendable (AIConversationRequest, Int) async throws -> String
   init(model: AIModel = AIModel(id: "fixture-model", name: "f", contextTokens: 128_000, maxOutputTokens: 8_000),
     answer: @escaping @Sendable (AIConversationRequest, Int) async throws -> String = { request, _ in AIFixtureBackend.cannedAnswer(request) }) {
     self.model = model; self.answer = answer
   }
+  var factoryCalls: Int { lock.withLock { factoryCount } }
   var requests: [AIConversationRequest] { lock.withLock { recorded.map(\.0) } }
   func record(_ request: AIConversationRequest) -> Int { lock.withLock { recorded.append((request, request.budget)); return recorded.count } }
   func revision() async -> UInt64 { 0 }
   func backend(provider: AIProvider, modelID: String) async throws -> any AIModelBackend {
-    AIRecordingBackend(owner: self, descriptor: AIBackendDescriptor(provider: provider, model: model, endpoint: "https://fixture.invalid",
+    lock.withLock { factoryCount += 1 }
+    return AIRecordingBackend(owner: self, descriptor: AIBackendDescriptor(provider: provider, model: model, endpoint: "https://fixture.invalid",
       apiVersion: nil, revision: 0))
   }
 }
@@ -78,6 +82,17 @@ private final class AIFlakyMaterials: AIMaterialProvider, @unchecked Sendable {
       fallbackChapters: fallbackChapters, loadedDanmaku: loadedDanmaku)
     if call == 1 { bundle.transcript = nil; bundle.transcriptNote = "字幕下载失败"; bundle.transient = true }
     return bundle
+  }
+}
+private final class AICountingMaterials: AIMaterialProvider, @unchecked Sendable {
+  private let lock = NSLock()
+  private var count = 0
+  var calls: Int { lock.withLock { count } }
+  func gather(source: AISource, kinds: Set<AIMaterialKind>, settings: AIMaterialSettings, identity: AuthSnapshot?,
+    fallbackChapters: [AIViewPoint], loadedDanmaku: [DanmakuComment]?) async throws -> AIMaterialBundle {
+    lock.withLock { count += 1 }
+    return try await AIFixtureMaterialProvider().gather(source: source, kinds: kinds, settings: settings, identity: identity,
+      fallbackChapters: fallbackChapters, loadedDanmaku: loadedDanmaku)
   }
 }
 /// Article sources carry their body themselves; nothing else is gathered.
@@ -229,6 +244,143 @@ final class M8AIServiceTests: XCTestCase, @unchecked Sendable {
     XCTAssertTrue(cleared.contains(.cancelled), "\(cleared)")
     let clearedThread = await other.thread(for: source)
     XCTAssertNil(clearedThread)
+  }
+
+  // Only operate on the temporary fixture database, never the app's database.
+  private func execute(_ sql: String, in url: URL) throws {
+    var db: OpaquePointer?
+    let opened = sqlite3_open_v2(url.path, &db, SQLITE_OPEN_READWRITE, nil)
+    defer { sqlite3_close(db) }
+    guard opened == SQLITE_OK, sqlite3_exec(db, sql, nil, nil, nil) == SQLITE_OK else {
+      throw BiliError.dependency("SQLite test fixture failed")
+    }
+  }
+
+  func testPendingOwnerSwitchHidesMemoryThreadAndBlocksNewRunsAndPreview() async throws {
+    let url = FileManager.default.temporaryDirectory.appendingPathComponent("ai-service-\(UUID().uuidString).sqlite")
+    defer { try? FileManager.default.removeItem(at: url) }
+    let store = try AIConversationStore(url: url)
+    let coordinator = AIIdentityCoordinator(store: store)
+    try await coordinator.apply(mid: 1, state: .appAuthorized)
+    let materials = AICountingMaterials()
+    let backends = AIRecordingBackends { _, _ in "fixture answer" }
+    let service = AIConversationService(store: store, materials: materials, backends: backends, identity: .unchecked)
+    let first = await collect(await service.start(preset: AIBuiltInPresets.question, source: source,
+      question: "old owner question", options: options(save: false)))
+    let original = try XCTUnwrap(completed(first))
+    let oldThread = await service.thread(for: source)
+    XCTAssertEqual(oldThread?.turns.map(\.id), [original.id])
+    XCTAssertEqual(materials.calls, 1)
+    XCTAssertEqual(backends.factoryCalls, 1)
+    XCTAssertEqual(backends.requests.count, 1)
+    XCTAssertEqual(try store.usage().sources, 0)
+
+    try execute("CREATE TRIGGER fail_meta BEFORE INSERT ON meta BEGIN SELECT RAISE(ABORT, 'fixture'); END", in: url)
+    do {
+      try await coordinator.apply(mid: 2, state: .appAuthorized)
+      XCTFail("Expected the owner transaction to fail")
+    } catch BiliError.dependency {}
+    let pendingThread = await service.thread(for: source)
+    XCTAssertNil(pendingThread)
+
+    let blocked = await collect(await service.start(preset: AIBuiltInPresets.question, source: source,
+      question: "blocked question", options: options()))
+    let regenerated = await collect(await service.regenerate(turnID: original.id, preset: AIBuiltInPresets.question,
+      source: source, options: options()))
+    let identityFailure = AIConversationFailure.identityChanged.localizedDescription
+    XCTAssertEqual(blocked, [.failed(identityFailure)])
+    XCTAssertEqual(regenerated, [.failed(identityFailure)])
+    do {
+      // Changed material options ensure this would need a fresh gather if not blocked.
+      _ = try await service.preview(preset: AIBuiltInPresets.question, source: source,
+        options: options(AIMaterialSettings(disabled: [.comments])))
+      XCTFail("preview should fail while the owner is unresolved")
+    } catch {
+      XCTAssertEqual(error as? AIConversationFailure, .identityChanged)
+    }
+    XCTAssertEqual(materials.calls, 1)
+    XCTAssertEqual(backends.factoryCalls, 1)
+    XCTAssertEqual(backends.requests.count, 1)
+
+    try execute("DROP TRIGGER fail_meta", in: url)
+    try await coordinator.apply(mid: 2, state: .appAuthorized)
+    let recoveredThread = await service.thread(for: source)
+    XCTAssertNil(recoveredThread)
+    let preview = try await service.preview(preset: AIBuiltInPresets.question, source: source, options: options())
+    guard case .unavailable = preview.rows.first(where: { $0.kind == .history })?.state else {
+      return XCTFail("history should be empty after switching owner")
+    }
+    XCTAssertEqual(materials.calls, 2) // The previous owner's material bundle is not reused.
+    // Even after recovery, a stale ID must not become a new turn for the new owner.
+    let stale = await collect(await service.regenerate(turnID: original.id, preset: AIBuiltInPresets.evaluation,
+      source: source, options: options()))
+    XCTAssertEqual(stale, [.failed(identityFailure)])
+    let recovered = await collect(await service.start(preset: AIBuiltInPresets.question, source: source,
+      question: "new owner question", options: options()))
+    XCTAssertNotNil(completed(recovered), "\(recovered)")
+    XCTAssertEqual(backends.factoryCalls, 3)
+    XCTAssertEqual(backends.requests.count, 2)
+    let prompt = try XCTUnwrap(backends.requests.last).messages.map(\.text).joined()
+    XCTAssertTrue(prompt.contains("new owner question"))
+    XCTAssertFalse(prompt.contains("old owner question"))
+    XCTAssertFalse(prompt.contains("blocked question"))
+    let newThread = await service.thread(for: source)
+    XCTAssertEqual(newThread?.turns.map(\.question), ["new owner question"])
+    XCTAssertEqual(try store.usage().sources, 1)
+  }
+
+  func testRunAndPreviewStopAfterOwnerChangesDuringIdentityLookup() async throws {
+    let store = try AIConversationStore(url: nil)
+    try store.switchOwner(to: "mid:1", purgeOthers: true)
+    let materials = AICountingMaterials()
+    let backends = AIRecordingBackends()
+    let runEntered = AsyncGate(), resumeRun = AsyncGate()
+    let runService = AIConversationService(store: store, materials: materials, backends: backends,
+      identity: AIIdentityGate {
+        await runEntered.open()
+        await resumeRun.wait()
+        return nil
+      })
+    let run = await runService.start(preset: AIBuiltInPresets.question, source: source,
+      question: "old question", options: options())
+    let collector = Task { await self.collect(run) }
+    await runEntered.wait()
+
+    let previewEntered = AsyncGate(), resumePreview = AsyncGate()
+    let previewService = AIConversationService(store: store, materials: materials, backends: backends,
+      identity: AIIdentityGate {
+        await previewEntered.open()
+        await resumePreview.wait()
+        return nil
+      })
+    let previewTask = Task { try await previewService.preview(preset: AIBuiltInPresets.question, source: source, options: options()) }
+    await previewEntered.wait()
+    try store.switchOwner(to: "mid:2", purgeOthers: true)
+    await resumeRun.open()
+    await resumePreview.open()
+    let events = await collector.value
+    XCTAssertEqual(failure(events), AIConversationFailure.identityChanged.localizedDescription)
+    XCTAssertNil(completed(events))
+    do {
+      _ = try await previewTask.value
+      XCTFail("preview should stop after the pinned ticket becomes stale")
+    } catch {
+      XCTAssertEqual(error as? AIConversationFailure, .identityChanged)
+    }
+    // A panel task cancelled during the switch can reach the service after the new owner is ready.
+    let cancelled = await Task {
+      withUnsafeCurrentTask { $0?.cancel() }
+      return await runService.start(preset: AIBuiltInPresets.question, source: source,
+        question: "old question", options: options())
+    }.value
+    let cancelledEvents = await collect(cancelled)
+    XCTAssertTrue(cancelledEvents.contains { if case .cancelled = $0 { return true }; return false })
+    XCTAssertEqual(materials.calls, 0)
+    XCTAssertEqual(backends.factoryCalls, 0)
+    XCTAssertTrue(backends.requests.isEmpty)
+    let thread = await runService.thread(for: source)
+    XCTAssertNil(thread)
+    XCTAssertEqual(try store.usage().sources, 0)
   }
 
   func testUnknownWindowShrinksAndRetriesOnOverflow() async throws {

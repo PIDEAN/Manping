@@ -47,6 +47,74 @@ private actor BrowseResponseGate {
     XCTFail("Timed out waiting for the feed task")
   }
 
+  func testPartitionDirectorySingleActivationAndChangedTokenReload() async throws {
+    let directory = BrowsePartitionDirectory()
+    let gate = BrowseResponseGate()
+    var calls = 0
+    let loader: BrowsePartitionDirectory.Loader = {
+      calls += 1
+      await gate.wait()
+      return [VideoPartition(id: calls, title: "Partition")]
+    }
+    directory.activate(refreshToken: 0, loader: loader)
+    for _ in 0..<20 { directory.activate(refreshToken: 0, loader: loader) }
+    try await eventually { calls == 1 }
+    XCTAssertTrue(directory.isLoading)
+    await gate.release()
+    try await eventually { !directory.isLoading }
+    directory.cancel()
+    directory.activate(refreshToken: 0, loader: loader)
+    await settle()
+    XCTAssertEqual(calls, 1, "same-token remount keeps loaded partitions")
+    directory.activate(refreshToken: 1, loader: loader)
+    try await eventually { !directory.isLoading }
+    XCTAssertEqual(calls, 2)
+    XCTAssertEqual(directory.partitions.map(\.id), [2])
+  }
+
+  func testPartitionDirectoryChangedTokenRejectsAnInFlightResponse() async throws {
+    let directory = BrowsePartitionDirectory()
+    let gate = BrowseResponseGate()
+    var calls = 0
+    let loader: BrowsePartitionDirectory.Loader = {
+      calls += 1
+      let id = calls
+      if id == 1 { await gate.wait() }
+      return [VideoPartition(id: id, title: "Partition")]
+    }
+    directory.activate(refreshToken: 0, loader: loader)
+    try await eventually { calls == 1 }
+    directory.activate(refreshToken: 1, loader: loader)
+    try await eventually { !directory.isLoading && calls == 2 }
+    await gate.release()
+    await settle()
+    XCTAssertEqual(directory.partitions.map(\.id), [2])
+  }
+
+  func testPartitionDirectoryCancelledRefreshRestartsOnSameTokenRemount() async throws {
+    let directory = BrowsePartitionDirectory()
+    let gate = BrowseResponseGate()
+    var calls = 0
+    let loader: BrowsePartitionDirectory.Loader = {
+      calls += 1
+      let id = calls
+      if id == 2 { await gate.wait() }
+      return [VideoPartition(id: id, title: "Partition")]
+    }
+    directory.activate(refreshToken: 0, loader: loader)
+    try await eventually { !directory.isLoading }
+    directory.activate(refreshToken: 1, loader: loader)
+    try await eventually { calls == 2 }
+    directory.cancel()
+    XCTAssertEqual(directory.partitions.map(\.id), [1])
+    XCTAssertFalse(directory.isLoading)
+    directory.activate(refreshToken: 1, loader: loader)
+    try await eventually { !directory.isLoading && calls == 3 }
+    await gate.release()
+    await settle()
+    XCTAssertEqual(directory.partitions.map(\.id), [3])
+  }
+
   func testSameActivationKeepsLoadedRowsAndCursorWithoutAnotherRequest() async throws {
     let feed = BrowseFeedModel(service: service())
     await settle()
@@ -63,6 +131,61 @@ private actor BrowseResponseGate {
     XCTAssertEqual(feed.state.nextCursor, "next")
     XCTAssertEqual(feed.state.items.first?.bvid, "BV-retained")
     feed.deactivate()
+  }
+
+  func testActivationDuringFirstIdentityDeliveryDoesNotRestartTheRequest() async throws {
+    let feed = BrowseFeedModel(service: service())
+    var calls = 0
+    feed.activate(key: "recommended", refreshToken: 0) { _ in
+      calls += 1
+      return BrowseVideoPage(items: [Video(bvid: "first", title: "First")], nextCursor: nil)
+    }
+    try await eventually { !feed.state.isLoading && !feed.state.items.isEmpty }
+    await settle()
+    XCTAssertEqual(calls, 1)
+  }
+
+  func testUnrelatedCancellationDoesNotSilentlyRepeatTheFirstPage() async throws {
+    let feed = BrowseFeedModel(service: service())
+    await settle()
+    var calls = 0
+    feed.activate(key: "popular", refreshToken: 0) { _ in
+      calls += 1
+      if calls == 1 { throw CancellationError() }
+      return BrowseVideoPage(items: [Video(bvid: "retry", title: "Retry")], nextCursor: nil)
+    }
+    try await eventually { !feed.state.isLoading }
+    XCTAssertEqual(calls, 1)
+    XCTAssertNotNil(feed.state.error)
+    feed.loadNext()
+    try await eventually { !feed.state.isLoading }
+    XCTAssertEqual(feed.state.items.first?.id, "retry")
+    XCTAssertNil(feed.state.error)
+  }
+
+  func testCursorLoopStopsAfterItsLastUniqueRowsAndRefreshResetsDeduplication() async throws {
+    let feed = BrowseFeedModel(service: service())
+    await settle()
+    var calls = 0
+    feed.activate(key: "popular", refreshToken: 0) { cursor in
+      calls += 1
+      let row = Video(bvid: cursor ?? "start", title: "Video")
+      return BrowseVideoPage(items: [row, row], nextCursor: cursor == "A" ? "B" : "A")
+    }
+    for _ in 0..<2 {
+      try await eventually { !feed.state.isLoading }
+      feed.loadNext()
+    }
+    try await eventually { !feed.state.isLoading }
+    XCTAssertEqual(feed.state.items.map(\.id), ["start", "A", "B"])
+    XCTAssertFalse(feed.state.hasMore)
+    feed.loadNext()
+    await settle()
+    XCTAssertEqual(calls, 3)
+    feed.refresh()
+    try await eventually { !feed.state.isLoading }
+    XCTAssertEqual(feed.state.items.map(\.id), ["start"])
+    XCTAssertTrue(feed.state.hasMore)
   }
 
   func testIdentityRefreshClearsEveryCachedSectionAndRejectsLateOldRows() async throws {

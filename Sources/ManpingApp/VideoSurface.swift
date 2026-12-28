@@ -6,12 +6,41 @@ import OpenGL.GL3
 import QuartzCore
 import SwiftUI
 
+/// Keep the latest track sample even while audio-only overrides it. A suspended
+/// layer must receive the next sample even if the player state did not change.
+struct VideoPlaybackState {
+  private(set) var active = false
+  private(set) var requestedVideo = false
+  private(set) var videoNeeded = false
+  private var appliedAudioOnly: Bool?
+
+  mutating func update(active: Bool, requestedVideo: Bool, audioOnly: Bool) -> Bool {
+    self.requestedVideo = requestedVideo
+    let needed = active && requestedVideo && !audioOnly
+    guard self.active != active || videoNeeded != needed || appliedAudioOnly != audioOnly else {
+      return false
+    }
+    self.active = active
+    videoNeeded = needed
+    appliedAudioOnly = audioOnly
+    return true
+  }
+
+  mutating func suspendOffscreen() {
+    requestedVideo = false
+    videoNeeded = false
+    appliedAudioOnly = nil
+  }
+}
 
 final class VideoSurface: NSView {
   let model: PlayerModel
   private var videoLayer: VideoLayer?
+  private var videoCover: CALayer?
   private var metalView: DanmakuView!
   private var observers: [NSObjectProtocol] = []
+  private var occlusionObserver: NSObjectProtocol?
+  private weak var hostWindow: NSWindow?
   private var displayTimer: Timer?
   private var lastDisplay = ""
   private var lastLayerSignature = ""
@@ -22,6 +51,7 @@ final class VideoSurface: NSView {
   var renderReady = false
   var displayEvidence = ""
   var renderEvidence: String { videoLayer?.statistics() ?? "" }
+  var offscreenEvidence: String { videoLayer?.offscreenEvidence ?? "" }
   /// Retain the counter, not the surface, while navigation dismantles its NSView.
   func diagnosticFrameCounter() -> () -> Int {
     let layer = videoLayer
@@ -79,8 +109,24 @@ final class VideoSurface: NSView {
           MpvEnginePool.shared.adopt(video, for: engine)
         }
         videoLayer = video
+        video.setVideoStartup(model.videoStartup)
+        setPlaybackActive(false)
         video.setSmoothMotion(model.videoSmoothMotion)
+        let covered = video.bind(player: model.playbackIdentity) { [weak self] ticket in
+          self?.revealVideo(ticket)
+        }
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
         layer?.addSublayer(video)
+        if covered {
+          // A sibling keeps CA drawing the video underneath, including paused startup.
+          let cover = CALayer()
+          cover.backgroundColor = NSColor.black.cgColor
+          cover.frame = video.frame
+          layer?.insertSublayer(cover, above: video)
+          videoCover = cover
+        }
+        CATransaction.commit()
         video.invalidateFrame()
         renderReady = true
       } catch { model.error = String(describing: error) }
@@ -89,12 +135,18 @@ final class VideoSurface: NSView {
     addSubview(metalView)
     for name in [
       NSWindow.didChangeScreenNotification, NSWindow.didChangeBackingPropertiesNotification,
+      NSWindow.didMiniaturizeNotification, NSWindow.didDeminiaturizeNotification,
       NSApplication.didChangeScreenParametersNotification,
     ] {
       observers.append(
         NotificationCenter.default.addObserver(forName: name, object: nil, queue: .main) {
-          [weak self] _ in
-          MainActor.assumeIsolated { self?.updateDisplay() }
+          [weak self] notification in
+          let changedWindow = notification.object as? NSWindow
+          MainActor.assumeIsolated {
+            guard let self else { return }
+            if let changedWindow, changedWindow !== self.window { return }
+            self.updateDisplay()
+          }
         })
     }
     // Headroom changes with brightness even without a screen-change notification.
@@ -104,11 +156,24 @@ final class VideoSurface: NSView {
     model.renderStarted()
   }
   required init?(coder: NSCoder) { fatalError() }
+  private func revealVideo(_ ticket: UUID) {
+    guard model.surface === self, videoLayer?.confirmDisplay(ticket) == true else { return }
+    removeVideoCover()
+  }
+  private func removeVideoCover() {
+    guard let videoCover else { return }
+    CATransaction.begin()
+    CATransaction.setDisableActions(true)
+    videoCover.removeFromSuperlayer()
+    CATransaction.commit()
+    self.videoCover = nil
+  }
   override func layout() {
     super.layout()
     CATransaction.begin()
     CATransaction.setDisableActions(true)
     let picture = Self.pictureFrame(in: bounds, aspect: pictureAspect.map { sourceAspect ?? $0 })
+    videoCover?.frame = picture
     if videoLayer?.frame != picture {
       videoLayer?.frame = picture
       videoLayer?.invalidateFrame()
@@ -120,17 +185,51 @@ final class VideoSurface: NSView {
     CATransaction.commit()
     // The danmaku cover the whole surface (the whole stage), not only the picture.
     metalView.frame = bounds
-    updateDisplay()
   }
   override func viewDidMoveToWindow() {
     super.viewDidMoveToWindow()
+    removeOcclusionObserver()
+    if let window, model.surface === self {
+      hostWindow = window
+      occlusionObserver = NotificationCenter.default.addObserver(
+        forName: NSWindow.didChangeOcclusionStateNotification, object: window, queue: .main
+      ) { [weak self, weak window] _ in
+        MainActor.assumeIsolated {
+          guard let self, let window, self.window === window, self.model.surface === self else {
+            return
+          }
+          self.updateVisibility()
+        }
+      }
+    }
     updateDisplay()
   }
+  private func removeOcclusionObserver() {
+    hostWindow = nil
+    if let occlusionObserver { NotificationCenter.default.removeObserver(occlusionObserver) }
+    occlusionObserver = nil
+  }
+  override func viewDidHide() {
+    super.viewDidHide()
+    setVideoVisible(false)
+  }
+  override func viewDidUnhide() {
+    super.viewDidUnhide()
+    updateDisplay()
+  }
+  private func updateVisibility() {
+    setVideoVisible(
+      window != nil && !isHiddenOrHasHiddenAncestor && !(window?.isMiniaturized ?? false))
+  }
   private func updateDisplay() {
+    guard model.surface === self else { return }
+    updateVisibility()
     guard let videoLayer else { return }
-    let screen = window?.screen ?? NSScreen.main
-    let potential = screen?.maximumPotentialExtendedDynamicRangeColorComponentValue ?? 1
-    let rawCurrent = screen?.maximumExtendedDynamicRangeColorComponentValue ?? 1
+    // During a Space handoff the host can briefly have no screen. Keep the last video clock
+    // and color target until AppKit identifies the actual display showing the picture.
+    guard let window, let screen = window.screen else { return }
+    let potential = screen.maximumPotentialExtendedDynamicRangeColorComponentValue
+    let rawCurrent = screen.maximumExtendedDynamicRangeColorComponentValue
     let arguments = ProcessInfo.processInfo.arguments
     let cap =
       arguments.firstIndex(of: "--headroom-cap").flatMap {
@@ -148,14 +247,9 @@ final class VideoSurface: NSView {
     let everySourceEDR = PlayerModel.diagnosticMode && !arguments.contains("--edr-hdr-only")
     let edr = videoLayer.floating && potential > 1 && !forcedSDR && (hdrSource || everySourceEDR)
     let deep = videoLayer.floating && (edr || hdrSource || forcedSDR || everySourceEDR)
-    let scale = window?.backingScaleFactor ?? 1
-    var refreshRate = Double(screen?.maximumFramesPerSecond ?? 60)
-    videoLayer.setVisible(
-      window != nil && !isHiddenOrHasHiddenAncestor && !(window?.isMiniaturized ?? false))
-    if let number = screen?.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber {
-      refreshRate = videoLayer.setDisplay(CGDirectDisplayID(number.uint32Value),
-        fallbackFPS: screen?.maximumFramesPerSecond ?? 60)
-    }
+    let scale = window.backingScaleFactor
+    let refreshRate = videoLayer.setDisplay(
+      screen.cgDirectDisplayID, fallbackFPS: screen.maximumFramesPerSecond)
     // Normal client API stays on the model's command queue, outside every render/CGL lock.
     if refreshRate != lastRefreshRate {
       lastRefreshRate = refreshRate
@@ -190,45 +284,125 @@ final class VideoSurface: NSView {
       model.set("target-peak", String(Int(peak)))
     }
   }
-  private var renderingActive = false
+  private var playback = VideoPlaybackState()
+  private var renderingActive: Bool { playback.active }
   var presentationExpected: Bool {
     PlaybackPresentation.expected(hasWindow: window != nil, hidden: isHiddenOrHasHiddenAncestor,
       miniaturized: window?.isMiniaturized ?? false,
       occlusionVisible: window?.occlusionState.contains(.visible) ?? false,
       renderingActive: renderingActive && renderReady && videoLayer != nil)
   }
-  /// Only the fixture's own surface is hidden; no window activation or renderer pacing changes.
+  /// Use the same visibility and pacing transitions as a real hidden surface.
   func setDiagnosticPresentationHidden(_ hidden: Bool) {
     guard PerformanceOptions.requested, PerformanceOptions.playsLocalMedia else { return }
     isHidden = hidden
     updateDisplay()
   }
-  func setPlaybackActive(_ active: Bool) {
-    renderingActive = active
-    videoLayer?.setPlaybackActive(active)
+  private var pauseFrameArmed = false
+  func setVideoStartup(_ stage: VideoStartup) { videoLayer?.setVideoStartup(stage) }
+  func suspendOffscreen() {
+    playback.suspendOffscreen()
+    videoLayer?.suspendOffscreen()
+  }
+  func audioOnlyChanged() {
+    setPlaybackActive(renderingActive, videoNeeded: playback.requestedVideo)
+    refreshDanmakuPreferences()
+  }
+  func setPlaybackActive(_ active: Bool, userPause: Bool = false, videoNeeded: Bool = true) {
+    if renderingActive && !active {
+      cancelCaptures()
+      pauseFrameArmed = userPause && presentationExpected
+    } else if !renderingActive && active {
+      for request in captures where request.paused { request.finish(nil) }
+    }
+    guard playback.update(active: active, requestedVideo: videoNeeded, audioOnly: model.audioOnly)
+    else { return }
+    videoLayer?.setPlaybackActive(
+      active, videoNeeded: playback.videoNeeded, audioOnly: model.audioOnly)
+  }
+  func presentPauseFrame() {
+    guard pauseFrameArmed else { return }
+    pauseFrameArmed = false
+    guard model.surface === self, renderReady, videoVisible, !renderingActive,
+      window?.occlusionState.contains(.visible) == true else { return }
+    videoLayer?.presentPauseFrame()
+  }
+  func cancelPauseFrame() {
+    pauseFrameArmed = false
+    videoLayer?.cancelPauseFrame()
   }
   /// The source's transfer became known or changed (SDR ↔ HDR): pick the output right away.
   func sourceTransferChanged() { updateDisplay() }
   func setSmoothMotion(_ value: Bool) { videoLayer?.setSmoothMotion(value) }
   func refreshDanmakuPreferences() { metalView?.refreshPreferences() }
   func danmakuTimelineChanged() { metalView?.timelineChanged() }
-  func captureVideoFrame(width: Int, height: Int) async -> CGImage? {
-    guard let videoLayer else { return nil }
-    return await withCheckedContinuation { continuation in
-      videoLayer.captureFrame(width: width, height: height) { continuation.resume(returning: $0) }
+  private var preparations: [VideoFramePreparation] = []
+  private var captures: [VideoFrameRequest] = []
+  var canCaptureVideoFrame: Bool { videoLayer != nil && videoVisible && renderReady }
+  func beginPreparation(_ preparation: VideoFramePreparation) { preparations.append(preparation) }
+  func endPreparation(_ preparation: VideoFramePreparation) {
+    preparations.removeAll { $0 === preparation }
+  }
+  private(set) var captureGeneration = 0
+  private var videoVisible = false
+  /// A new interval also detects cover/uncover pairs between diagnostic samples.
+  private(set) var exposureID: UUID?
+  private func setVideoVisible(_ requested: Bool) {
+    // viewWillMove can still see the old window. Only its installed observer
+    // grants ownership, including when the view is hidden or miniaturized.
+    let attached = hostWindow != nil && hostWindow === window && model.surface === self
+    let visible = requested && attached
+    if videoVisible && !visible { cancelCaptures() }
+    videoVisible = visible
+    // Covered windows still need normal VO service and may take screenshots.
+    // Only the bundled renderer can identify a moving frame under the VO lock.
+    let exposed = visible && window?.occlusionState.contains(.visible) == true
+    if exposed != (exposureID != nil) { exposureID = exposed ? UUID() : nil }
+    videoLayer?.setVisible(visible, exposed: exposed, attached: attached)
+    metalView?.setExposed(exposed)
+  }
+  /// Covers requests still on the render queue and those already converting a readback.
+  func cancelCaptures() {
+    cancelPauseFrame()
+    captureGeneration &+= 1
+    for preparation in preparations { preparation.cancel() }
+    preparations.removeAll()
+    for request in captures { request.finish(nil) }
+    captures.removeAll()
+  }
+  func captureVideoFrame(_ request: VideoFrameRequest) async -> CGImage? {
+    guard let videoLayer, canCaptureVideoFrame, !Task.isCancelled, .now() < request.deadline
+    else { return nil }
+    captures.append(request)
+    defer { captures.removeAll { $0 === request } }
+    return await withTaskCancellationHandler {
+      await withCheckedContinuation { continuation in
+        if request.install({ continuation.resume(returning: $0) }) {
+          videoLayer.captureFrame(request)
+        } else {
+          continuation.resume(returning: nil)
+        }
+      }
+    } onCancel: {
+      request.finish(nil)
     }
   }
   func stopRendering() {
-    renderingActive = false
+    cancelCaptures()
+    playback = VideoPlaybackState()
+    exposureID = nil
     displayTimer?.invalidate()
     displayTimer = nil
+    removeOcclusionObserver()
     for observer in observers { NotificationCenter.default.removeObserver(observer) }
     observers.removeAll()
     // The pool owns the render layer; park it hidden so the next surface can re-host it.
     videoLayer?.setVisible(false)
+    videoLayer?.unbind()
     videoLayer?.setPlaybackActive(false)
     videoLayer?.removeFromSuperlayer()
     videoLayer = nil
+    removeVideoCover()
     metalView.stop()
     renderReady = false
     if model.surface === self { model.surface = nil }
@@ -237,7 +411,10 @@ final class VideoSurface: NSView {
   /// teardown happens in `PlayerSurface.dismantleNSView` or when a new surface takes over —
   /// stopping here left the player permanently black after a temporary removal.
   override func viewWillMove(toWindow newWindow: NSWindow?) {
-    if newWindow == nil { videoLayer?.setVisible(false) }
+    if newWindow !== window {
+      removeOcclusionObserver()
+      setVideoVisible(false)
+    }
     super.viewWillMove(toWindow: newWindow)
   }
 }

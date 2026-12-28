@@ -202,6 +202,9 @@ import SwiftUI
       rooms += appended; nextPage = continuation
       hasMore = more && !appended.isEmpty && continuation > page
     } catch is CancellationError {
+      // Navigation invalidates the revision. If the service cancelled an otherwise current
+      // read, a near-end scroll must wait for an explicit retry instead of looping.
+      if generation == revision { self.error = "加载已中断，请重试。" }
     } catch { if generation == revision { self.error = error.localizedDescription } }
     if generation == revision { isLoading = false; saveCurrent() }
   }

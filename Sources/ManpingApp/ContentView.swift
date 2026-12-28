@@ -92,7 +92,10 @@ private struct ShellContent: View {
             .transition(sidebarTransition)
         }
         // Without the sidebar the window buttons sit over the toolbar's leading edge.
-        contentColumn(leadingInset: mode == .hidden ? 72 : 0, immersive: immersive, playbackPage: playbackPage)
+        let sidebarWidth = mode == .full ? Theme.sidebarWidth : mode == .rail ? Theme.sidebarRailWidth : 0
+        let leadingInset: CGFloat = mode == .hidden ? 72 : 0
+        contentColumn(leadingInset: leadingInset, compact: geometry.size.width - sidebarWidth - leadingInset < 900,
+          immersive: immersive, playbackPage: playbackPage)
       }
       // ⌃⌘S on the playback page: the sidebar over the page; a click anywhere else puts it away.
       .overlay(alignment: .leading) {
@@ -152,10 +155,14 @@ private struct ShellContent: View {
     .foregroundStyle(Theme.text(scheme))
     .glassEffect(.regular, in: RoundedRectangle(cornerRadius: Theme.Radius.lg, style: .continuous))
   }
+  // Bundle artwork is immutable; avoid reopening it on each shell update.
+  private static let brandLogo: NSImage? = Bundle.module.url(forResource: "StoreLogo", withExtension: "png")
+    .flatMap { NSImage(contentsOf: $0) }
+
   /// The only place the brand mark appears: icon 24 pt and 满屏 (15 bold, tracking +2).
   private func brand(rail: Bool) -> some View {
     HStack(spacing: 8) {
-      if let url = Bundle.module.url(forResource: "StoreLogo", withExtension: "png"), let logo = NSImage(contentsOf: url) {
+      if let logo = Self.brandLogo {
         Image(nsImage: logo).resizable().frame(width: 24, height: 24)
           .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
       }
@@ -216,7 +223,7 @@ private struct ShellContent: View {
   private func avatar(size: CGFloat) -> some View {
     Group {
       if model.accountAvatar != nil {
-        CachedImage(url: model.accountAvatar)
+        Thumbnail(url: model.accountAvatar, width: size, height: size)
       } else {
         Image(systemName: "person.crop.circle.fill").resizable().foregroundStyle(Theme.tertiaryText(scheme))
       }
@@ -264,7 +271,7 @@ private struct ShellContent: View {
 
   // MARK: Content and toolbar
 
-  private func contentColumn(leadingInset: CGFloat, immersive: Bool, playbackPage: Bool) -> some View {
+  private func contentColumn(leadingInset: CGFloat, compact: Bool, immersive: Bool, playbackPage: Bool) -> some View {
     VStack(spacing: 0) {
       Color.clear.frame(height: immersive ? 0 : Theme.toolbarHeight)
       pageContent.frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -272,7 +279,7 @@ private struct ShellContent: View {
     }
     // Pages describe their toolbar with `.pageToolbar(…)`; it is drawn once, here.
     .overlayPreferenceValue(PageToolbarKey.self, alignment: .top) { item in
-      if !immersive { toolbar(item, leadingInset: leadingInset, divided: !playbackPage) }
+      if !immersive { toolbar(item, leadingInset: leadingInset, compact: compact, divided: !playbackPage) }
     }
   }
   private var showsHomeTabs: Bool {
@@ -280,25 +287,25 @@ private struct ShellContent: View {
   }
   /// `divided`: a hairline under the toolbar; the playback page's stage and panel keep their own
   /// 12 pt gap below it instead.
-  private func toolbar(_ item: PageToolbarItem?, leadingInset: CGFloat, divided: Bool) -> some View {
-    HStack(spacing: 12) {
+  private func toolbar(_ item: PageToolbarItem?, leadingInset: CGFloat, compact: Bool, divided: Bool) -> some View {
+    HStack(spacing: compact ? 6 : 12) {
       navigationButtons
-      PageToolbarTitle(item: item, fallback: model.toolbarTitle).layoutPriority(-1)
+      PageToolbarTitle(item: item, fallback: model.toolbarTitle)
       if showsHomeTabs {
         SegmentedTabs(options: AppModel.PopularTab.allCases.map { ($0, $0.rawValue) },
           selection: Binding(get: { model.popularTab }, set: { model.selectPopularTab($0) })).fixedSize()
       } else if let segments = item?.segments {
         segments.fixedSize()
       }
-      Spacer(minLength: 8)
+      Spacer(minLength: compact ? 0 : 8)
       if let accessory = item?.accessory {
-        HStack(spacing: 8) { accessory }.fixedSize()
+        HStack(spacing: compact ? 6 : 8) { accessory }.fixedSize()
       }
-      searchBox.frame(minWidth: 180, idealWidth: 300, maxWidth: 300)
+      searchBox.frame(minWidth: compact ? 112 : 180, idealWidth: 300, maxWidth: 300)
       refreshButton(item)
     }
     .foregroundStyle(Theme.text(scheme))
-    .padding(.leading, 16 + leadingInset).padding(.trailing, 16)
+    .padding(.leading, (compact ? 10 : 16) + leadingInset).padding(.trailing, compact ? 10 : 16)
     .frame(height: Theme.toolbarHeight)
     .overlay(alignment: .bottom) { Hairline().opacity(divided ? 1 : 0) }
   }
@@ -307,11 +314,11 @@ private struct ShellContent: View {
       Button { model.goBack() } label: {
         Image(systemName: "chevron.backward").font(.system(size: 14, weight: .medium))
           .frame(width: 34, height: Theme.toolbarControlHeight)
-      }.disabled(!model.canGoBack).help("返回（⌘[）")
+      }.disabled(!model.canGoBack).help("返回（⌘[）").accessibilityLabel("返回")
       Button { model.goForward() } label: {
         Image(systemName: "chevron.forward").font(.system(size: 14, weight: .medium))
           .frame(width: 34, height: Theme.toolbarControlHeight)
-      }.disabled(!model.canGoForward).help("前进（⌘]）")
+      }.disabled(!model.canGoForward).help("前进（⌘]）").accessibilityLabel("前进")
     }.buttonStyle(ChromeButtonStyle(capsule: true)).padding(.horizontal, 2)
       .glassEffect(.regular.interactive(), in: Capsule())
   }
@@ -325,6 +332,7 @@ private struct ShellContent: View {
       }.frame(width: Theme.toolbarControlHeight, height: Theme.toolbarControlHeight)
     }.buttonStyle(ChromeButtonStyle(capsule: true)).disabled(item?.refreshing == true)
       .glassEffect(.regular.interactive(), in: Circle()).help("刷新（⌘R）")
+      .accessibilityLabel(item?.refreshing == true ? "正在刷新" : "刷新")
   }
   private var searchBox: some View {
     M3SearchBox(suggestions: suggestions, text: $model.search, suggestionsEnabled: model.appSettings.bool(.searchSuggestions),

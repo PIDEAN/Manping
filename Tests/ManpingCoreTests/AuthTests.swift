@@ -18,6 +18,12 @@ private final class FixtureStore: AuthCredentialStore, @unchecked Sendable {
     }
   }
 }
+private final class RefreshClock: @unchecked Sendable {
+  private let lock = NSLock()
+  private var date = Date(timeIntervalSince1970: 1_000)
+  var now: Date { lock.withLock { date } }
+  func advance(_ seconds: TimeInterval) { lock.withLock { date += seconds } }
+}
 private enum FixtureStorageFailure: Error { case denied }
 private final class FailingFixtureStore: AuthCredentialStore, @unchecked Sendable {
   let base = FixtureStore()
@@ -675,37 +681,95 @@ final class AuthTests: XCTestCase, @unchecked Sendable {
     XCTAssertEqual(store.loadToken(), old)
   }
   func testHTTPRejectionIsNotRetriedOrDisplayedVerbatim() async throws {
-    let store = FixtureStore()
-    store.saveToken(
-      AppToken(
-        mid: 123, accessToken: "fixture-old", refreshToken: "fixture-old-refresh", expiresAt: 10))
-    let transport = FixtureTransport([.init("secret-server-body", status: 401)])
-    let service = BiliService(transport: transport, credentials: store)
+    let old = AppToken(
+      mid: 123, accessToken: "fixture-old", refreshToken: "fixture-old-refresh", expiresAt: 10)
+    for status in [401, 429, 500] {
+      let store = FixtureStore()
+      store.saveToken(old)
+      let transport = FixtureTransport([.init("secret-server-body", status: status)])
+      let service = BiliService(transport: transport, credentials: store)
+      try await service.restoreCookies()
+      do {
+        _ = try await service.ensureAppToken()
+        XCTFail("Must reject")
+      } catch AuthFailure.rejected(let code) { XCTAssertEqual(code, status) }
+      let requests = await transport.requests
+      XCTAssertEqual(requests.count, 1)
+      XCTAssertEqual(store.loadToken(), old, "HTTP failure is not a business rejection")
+    }
+  }
+  func testRefreshTransportRetryIsBoundedAndCooldownAllowsRecovery() async throws {
+    let store = FixtureStore(), clock = RefreshClock()
+    let old = AppToken(
+      mid: 123, accessToken: "fixture-old", refreshToken: "fixture-old-refresh", expiresAt: 10)
+    store.saveToken(old)
+    let transport = FixtureTransport([tokenReply])
+    await transport.failNext(2)
+    let service = BiliService(transport: transport, credentials: store, now: { clock.now })
     try await service.restoreCookies()
-    do {
-      _ = try await service.ensureAppToken()
-      XCTFail("Must reject")
-    } catch AuthFailure.rejected(let code) { XCTAssertEqual(code, 401) }
+    let before = await service.authSnapshot()
+    for _ in 0..<3 {
+      do {
+        _ = try await service.ensureAppToken()
+        XCTFail("Must stop retrying")
+      } catch AuthFailure.transport {}
+    }
+    let requests = await transport.requests
+    XCTAssertEqual(requests.count, 2, "Cooldown prevents a new flight per caller")
+    XCTAssertEqual(store.loadToken(), old)
+    let failed = await service.authSnapshot()
+    XCTAssertTrue(failed.sameIdentity(as: before))
+    XCTAssertNil(failed.token, "Expired token is not published")
+    clock.advance(BiliService.refreshFailureCooldown)
+    let recovered = try await service.ensureAppToken()
+    XCTAssertEqual(recovered.accessToken, "fixture-access")
+    XCTAssertEqual(store.loadToken(), recovered)
+    let recoveredRequests = await transport.requests
+    XCTAssertEqual(recoveredRequests.count, 3)
+  }
+  func testMalformedRefreshPreservesTokenAndIdentityChangeResetsCooldown() async throws {
+    let store = FixtureStore(), clock = RefreshClock()
+    let old = AppToken(
+      mid: 123, accessToken: "fixture-old", refreshToken: "fixture-old-refresh", expiresAt: 10)
+    store.saveToken(old)
+    let transport = FixtureTransport([
+      .init(#"{"code":true}"#), .init(#"{"code":0,"data":{}}"#), tokenReply,
+    ])
+    let service = BiliService(transport: transport, credentials: store, now: { clock.now })
+    try await service.restoreCookies()
+    for _ in 0..<2 {
+      do {
+        _ = try await service.ensureAppToken()
+        XCTFail("Malformed refresh must fail")
+      } catch AuthFailure.invalidResponse {}
+    }
     let requests = await transport.requests
     XCTAssertEqual(requests.count, 1)
-    XCTAssertNil(store.loadToken())
+    XCTAssertEqual(store.loadToken(), old)
+    clock.advance(BiliService.refreshFailureCooldown)
+    do {
+      _ = try await service.ensureAppToken()
+      XCTFail("Invalid success payload must fail")
+    } catch AuthFailure.invalidResponse {}
+    XCTAssertEqual(store.loadToken(), old)
+    _ = await service.beginLogin()
+    let recovered = try await service.ensureAppToken()
+    XCTAssertEqual(store.loadToken(), recovered)
   }
-  func testRefreshTransportRetryIsBounded() async throws {
-    let store = FixtureStore()
-    store.saveToken(
-      AppToken(
-        mid: 123, accessToken: "fixture-old", refreshToken: "fixture-old-refresh", expiresAt: 10))
-    let transport = FixtureTransport([])
-    await transport.failNext(3)
-    let service = BiliService(transport: transport, credentials: store)
+  func testRefreshTokenStorageFailureDoesNotClearOldToken() async throws {
+    let store = FailingFixtureStore()
+    let old = AppToken(
+      mid: 123, accessToken: "fixture-old", refreshToken: "fixture-old-refresh", expiresAt: 10)
+    store.base.saveToken(old)
+    store.failNewToken = true
+    let service = BiliService(transport: FixtureTransport([tokenReply]), credentials: store)
     try await service.restoreCookies()
     do {
       _ = try await service.ensureAppToken()
-      XCTFail("Must stop retrying")
-    } catch AuthFailure.transport {}
-    let requests = await transport.requests
-    XCTAssertEqual(requests.count, 2)
-    XCTAssertNil(store.loadToken())
+      XCTFail("Storage must fail")
+    } catch FixtureStorageFailure.denied {}
+    XCTAssertEqual(store.loadToken(), old)
+    XCTAssertEqual(store.writes, ["cookies", "newToken"])
   }
   func testRefreshTransientFailureCanRecover() async throws {
     let store = FixtureStore()

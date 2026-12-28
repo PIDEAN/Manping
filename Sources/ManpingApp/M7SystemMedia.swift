@@ -1,5 +1,6 @@
 import AppKit
 import Combine
+import ManpingCore
 import MediaPlayer
 
 /// The root coordinator supplies navigation and cached artwork. This class performs
@@ -8,6 +9,8 @@ import MediaPlayer
   private var commands: [(MPRemoteCommand, Any)] = []
   private var subscriptions = Set<AnyCancellable>()
   private var artwork: MPMediaItemArtwork?
+  private var lastPublished: NowPlayingProgress?
+  private let resync = NowPlayingResync()
   private weak var player: PlayerModel?
   private var title = ""
   private var artist = ""
@@ -39,13 +42,17 @@ import MediaPlayer
         // @Published delivers before its property's storage changes.
         self?.publish(time: time, duration: duration, paused: paused, speed: speed)
       }.store(in: &subscriptions)
-    publish(time: player.time, duration: player.duration, paused: player.paused, speed: player.speed)
   }
   func updateArtwork(_ image: NSImage) {
     // NSImage is used only to satisfy the MediaPlayer artwork callback; it is an
     // immutable image supplied by the main-actor image cache.
     artwork = Self.makeArtwork(MediaArtworkImage(image), size: image.size)
-    if let player { publish(time: player.time, duration: player.duration, paused: player.paused, speed: player.speed) }
+    refresh()
+  }
+  private func refresh() {
+    if let player {
+      publish(time: player.time, duration: player.duration, paused: player.paused, speed: player.speed, refreshRequested: true)
+    }
   }
   /// MediaPlayer invokes the artwork handler on its own background queue. A closure formed inside
   /// this @MainActor class inherits main-actor isolation and traps the Swift 6 runtime check there,
@@ -56,9 +63,10 @@ import MediaPlayer
     MPMediaItemArtwork(boundsSize: size) { @Sendable _ in immutable.image }
   }
   func clear() {
+    resync.cancel()
     subscriptions.removeAll()
     for (command, target) in commands { command.removeTarget(target); command.isEnabled = false }
-    commands.removeAll(); player = nil; artwork = nil
+    commands.removeAll(); player = nil; artwork = nil; lastPublished = nil
     MPNowPlayingInfoCenter.default().nowPlayingInfo = nil
     MPNowPlayingInfoCenter.default().playbackState = .stopped
   }
@@ -88,7 +96,11 @@ import MediaPlayer
       return .success
     }
   }
-  private func publish(time: Double, duration: Double, paused: Bool, speed: Double) {
+  private func publish(time: Double, duration: Double, paused: Bool, speed: Double, refreshRequested: Bool = false) {
+    let snapshot = NowPlayingProgress(time: time, duration: duration, paused: paused, speed: speed,
+      uptime: ProcessInfo.processInfo.systemUptime)
+    guard snapshot.needsUpdate(since: lastPublished, live: live, refreshRequested: refreshRequested) else { return }
+    lastPublished = snapshot
     var info: [String: Any] = [MPMediaItemPropertyTitle: title, MPMediaItemPropertyArtist: artist,
       MPNowPlayingInfoPropertyElapsedPlaybackTime: max(0, time.isFinite ? time : 0),
       MPMediaItemPropertyPlaybackDuration: max(0, duration.isFinite ? duration : 0),
@@ -102,8 +114,30 @@ import MediaPlayer
     }
     MPNowPlayingInfoCenter.default().nowPlayingInfo = info
     MPNowPlayingInfoCenter.default().playbackState = paused ? .paused : .playing
+    resync.afterPublication(live: live) { [weak self] in self?.refresh() }
   }
 }
+
+/// PlaybackClock omits identical positions. A stalled VOD still needs a fresh anchor.
+@MainActor final class NowPlayingResync {
+  private let interval: Duration
+  private var task: Task<Void, Never>?
+
+  init(interval: Duration = .seconds(30)) { self.interval = interval }
+
+  func afterPublication(live: Bool, refresh: @escaping @MainActor () -> Void) {
+    cancel()
+    guard !live else { return }
+    task = Task { [interval] in
+      do { try await Task.sleep(for: interval) } catch { return }
+      guard !Task.isCancelled else { return }
+      refresh()
+    }
+  }
+
+  func cancel() { task?.cancel(); task = nil }
+}
+
 private final class MediaArtworkImage: @unchecked Sendable {
   let image: NSImage
   init(_ image: NSImage) { self.image = image }

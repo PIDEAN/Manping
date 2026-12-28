@@ -42,7 +42,7 @@ import SwiftUI
       for segment in segments {
         guard case .emote(_, let url) = segment, images[url] == nil else { continue }
         do {
-          let decoded = try await ImageCache.shared.imageForReader(for: url)
+          let decoded = try await ImageCache.shared.imageForReader(for: url, maxPixelSize: 64)
           try Task.checkCancellation()
           guard coordinator?.revision == revision, let view else { return }
           images[url] = NSImage(cgImage: decoded, size: NSSize(width: 20, height: 20))

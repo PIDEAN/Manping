@@ -355,7 +355,7 @@ struct AIPendingCard: View {
   var body: some View {
     VStack(alignment: .leading, spacing: 10) {
       if !pending.text.isEmpty {
-        AIMarkdownView(text: pending.text + " ▍", seek: nil, duration: nil)
+        AIMarkdownView(text: pending.text + " ▍", seek: nil, duration: nil, streaming: true)
       }
       if case .segmenting(let done, let total) = pending.status, total > 0 {
         VStack(alignment: .leading, spacing: 6) {

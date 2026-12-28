@@ -73,7 +73,7 @@ struct CommentBodyText: View {
     let side = size + 5
     for case .emote(_, let url) in segments where images[url] == nil {
       do {
-        let decoded = try await ImageCache.shared.imageForReader(for: url)
+        let decoded = try await ImageCache.shared.imageForReader(for: url, maxPixelSize: 64)
         try Task.checkCancellation()
         images[url] = NSImage(cgImage: decoded, size: NSSize(width: side, height: side))
       } catch is CancellationError { return } catch { /* Keep the token as text when an image fails. */ }
@@ -148,7 +148,7 @@ struct CommentCell: View {
   }
 
   @ViewBuilder private var avatar: some View {
-    let image = CachedImage(url: comment.author.avatar).frame(width: 32, height: 32).clipShape(Circle())
+    let image = Thumbnail(url: comment.author.avatar, width: 32, height: 32).clipShape(Circle())
     if let onAuthor, comment.author.mid > 0 { Button(action: onAuthor) { image }.buttonStyle(.plain) }
     else { image }
   }

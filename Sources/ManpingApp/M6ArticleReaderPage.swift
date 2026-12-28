@@ -279,22 +279,36 @@ struct ArticleReaderPage: View {
       }
       .environment(\.openURL, OpenURLAction { routeLink($0) })
   }
-  /// Header, text and the action rail floating over the text.
+  /// Measure the actual reading pane: comments and AI can take another 340–380 pt.
   private var reading: some View {
-    VStack(spacing: 0) {
-      readerHeader
-      content
-    }.overlay(alignment: .topTrailing) {
-      if reader.detail != nil { actionRail.padding(.trailing, 20).padding(.top, Theme.pageHeaderHeight + 128) }
-    }
+    GeometryReader { geometry in
+      let beside = ArticleFormat.roomForRail(geometry.size)
+      VStack(spacing: 0) {
+        readerHeader(inlineActions: !beside, width: geometry.size.width)
+        content
+      }.overlay(alignment: .trailing) {
+        if beside, reader.detail != nil {
+          actionRail(horizontal: false).padding(.trailing, 20).padding(.top, Theme.pageHeaderHeight)
+        }
+      }
+    }.translationSheet(isPresented: $showingTranslation, text: showingTranslation ? articlePlainText : "")
   }
-  private var readerHeader: some View {
+  private func readerHeader(inlineActions: Bool, width: CGFloat) -> some View {
     HStack(spacing: 8) {
-      Text(reader.detail?.article.partition.map { "专栏 · \($0.title)" } ?? "专栏").font(Theme.Font.body)
-        .foregroundStyle(Theme.secondaryText(scheme)).lineLimit(1)
-      Spacer(minLength: 8)
-      if reader.detail != nil { ArticleFontSizeControl(size: $fontSize) }
-    }.padding(.leading, 24).padding(.trailing, 16).frame(height: Theme.pageHeaderHeight)
+      if width >= 520 || !inlineActions || reader.detail == nil {
+        Text(reader.detail?.article.partition.map { "专栏 · \($0.title)" } ?? "专栏").font(Theme.Font.body)
+          .foregroundStyle(Theme.secondaryText(scheme)).lineLimit(1)
+        Spacer(minLength: 8)
+      }
+      if reader.detail != nil {
+        if inlineActions {
+          actionRail(horizontal: true)
+          Spacer(minLength: 0)
+        }
+        ArticleFontSizeControl(size: $fontSize).fixedSize()
+      }
+    }.padding(.leading, width < 520 ? 8 : 24).padding(.trailing, width < 520 ? 8 : 16)
+      .frame(maxWidth: .infinity).frame(height: Theme.pageHeaderHeight)
       .overlay(alignment: .bottom) { Hairline() }
       .overlay(alignment: .bottom) { if reader.detail != nil { ArticleProgressBar(progress: progress) } }
   }
@@ -312,7 +326,7 @@ struct ArticleReaderPage: View {
   private func articleBody(_ detail: ArticleDetail) -> some View {
     let size = min(ArticleFormat.fontSizeRange.upperBound, max(ArticleFormat.fontSizeRange.lowerBound, fontSize))
     return ScrollView {
-      VStack(alignment: .leading, spacing: 18) {
+      LazyVStack(alignment: .leading, spacing: 18) {
         Text(detail.article.title).font(.system(size: 28, weight: .bold)).lineSpacing(3).textSelection(.enabled)
         authorRow(detail)
         if let warning = detail.metadataWarning {
@@ -328,7 +342,7 @@ struct ArticleReaderPage: View {
         }
         Text("\(detail.article.wordCount) 字 · \(detail.article.stats.coins) 硬币")
           .font(Theme.Font.caption).foregroundStyle(Theme.secondaryText(scheme))
-      }.frame(maxWidth: 680, alignment: .leading).frame(maxWidth: .infinity)
+      }.frame(maxWidth: ArticleFormat.columnWidth, alignment: .leading).frame(maxWidth: .infinity)
         .padding(.horizontal, 24).padding(.top, 36).padding(.bottom, 48)
     }.onScrollGeometryChange(for: Double.self) { geometry in
       let range = Double(geometry.contentSize.height - geometry.containerSize.height)
@@ -348,7 +362,7 @@ struct ArticleReaderPage: View {
     return HStack(spacing: 10) {
       Button { onUser(detail.article.author.id) } label: {
         HStack(spacing: 10) {
-          CachedImage(url: detail.article.author.avatar).frame(width: 28, height: 28).clipShape(Circle())
+          Thumbnail(url: detail.article.author.avatar, width: 28, height: 28).clipShape(Circle())
           Text(detail.article.author.name).font(.system(size: 12, weight: .semibold)).foregroundStyle(Theme.text(scheme))
         }
       }.buttonStyle(.plain).disabled(detail.article.author.id <= 0)
@@ -407,7 +421,7 @@ struct ArticleReaderPage: View {
     }
     return result
   }
-  private var actionRail: some View {
+  private func actionRail(horizontal: Bool) -> some View {
     var items: [ArticleActionRail.Item] = [
       .init(id: "like", label: "点赞", icon: reader.liked ? "hand.thumbsup.fill" : "hand.thumbsup",
         detail: ArticleFormat.count(reader.likes), selected: reader.liked, disabled: !reader.canInteract) {
@@ -435,8 +449,7 @@ struct ArticleReaderPage: View {
     items.append(.init(id: "refresh", label: "刷新", icon: "arrow.clockwise", disabled: reader.busy) {
       Task { await reader.load(id: id) }
     })
-    return ArticleActionRail(items: items, busy: reader.busy)
-      .translationSheet(isPresented: $showingTranslation, text: articlePlainText)
+    return ArticleActionRail(items: items, busy: reader.busy, horizontal: horizontal)
   }
   private var commentPanel: some View {
     VStack(spacing: 0) {
@@ -546,7 +559,7 @@ private struct ArticleReaderImage: View {
       if DebugUIFixtures.enabled && url.host == "fixture.invalid" { return }
       #endif
       do {
-        let result = try await ImageCache.shared.imageForReader(for: url)
+        let result = try await ImageCache.shared.imageForReader(for: url, maxPixelSize: 1600)
         try Task.checkCancellation()
         image = NSImage(cgImage: result, size: .zero)
       } catch is CancellationError {} catch { failed = true }

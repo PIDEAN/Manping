@@ -164,7 +164,7 @@ public enum AIMarkdownBlock: Equatable {
     parsedComments = commentText == nil ? nil : value
     return value
   }
-  public func inline(_ source: String, seekable: Bool, duration: Double?) -> AttributedString {
+  public func inline(_ source: String, seekable: Bool, duration: Double?, cacheable: Bool = true) -> AttributedString {
     let key = InlineKey(source: source, seekable: seekable, duration: duration?.isFinite == true ? duration : nil)
     if let value = inlines[key] { return value }
     inlineParses += 1
@@ -173,7 +173,7 @@ public enum AIMarkdownBlock: Equatable {
       options: .init(interpretedSyntax: .inlineOnlyPreservingWhitespace))) ?? AttributedString(source)
     // Include parser expansion in the budget (timestamps can add seek URLs).
     let bytes = source.utf8.count + linked.utf8.count
-    if bytes <= maximumBytes, maximumEntries > 0 {
+    if cacheable, bytes <= maximumBytes, maximumEntries > 0 {
       if inlines.count >= maximumEntries || inlineBytes + bytes > maximumBytes {
         inlines.removeAll(keepingCapacity: true); inlineBytes = 0
       }

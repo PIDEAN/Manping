@@ -76,15 +76,46 @@ public final class ChatGPTLoopbackReceiver: ChatGPTCallbackReceiving, @unchecked
     continuation?.resume(with: result)
   }
 
+  private static let headerEnd = Data("\r\n\r\n".utf8)
+  private static let headerLimit = 16 * 1024
+
+  /// Only origin-form requests for the exact listening authority are callbacks.
+  static func callbackComponents(_ request: Data, port: UInt16) -> URLComponents? {
+    guard let end = request.range(of: headerEnd)?.lowerBound, end <= headerLimit - headerEnd.count,
+      let head = String(data: request.prefix(end), encoding: .utf8) else { return nil }
+    let lines = head.components(separatedBy: "\r\n")
+    let parts = lines[0].split(separator: " ", omittingEmptySubsequences: false)
+    guard parts.count == 3, parts[0] == "GET", parts[1].hasPrefix("/"), !parts[1].hasPrefix("//"),
+      parts[2] == "HTTP/1.1" || parts[2] == "HTTP/1.0" else { return nil }
+    var hosts: [String] = []
+    for line in lines.dropFirst() {
+      let field = line.split(separator: ":", maxSplits: 1, omittingEmptySubsequences: false)
+      guard field.count == 2, !field[0].isEmpty, !field[0].contains(where: { $0.isWhitespace }) else { return nil }
+      if field[0].lowercased() == "host" {
+        hosts.append(field[1].trimmingCharacters(in: CharacterSet(charactersIn: " \t")))
+      }
+    }
+    let authority = "127.0.0.1:\(port)"
+    guard hosts == [authority], let target = URLComponents(string: "http://" + authority + parts[1]),
+      target.path == Self.path, target.fragment == nil else { return nil }
+    return target
+  }
+
   private func handle(_ connection: NWConnection) {
     connection.start(queue: queue)
-    connection.receive(minimumIncompleteLength: 1, maximumLength: 16 * 1024) { [weak self] data, _, _, _ in
+    receiveHeader(connection, buffered: Data())
+  }
+
+  private func receiveHeader(_ connection: NWConnection, buffered: Data) {
+    connection.receive(minimumIncompleteLength: 1, maximumLength: Self.headerLimit - buffered.count) { [weak self] data, _, complete, error in
       guard let self else { connection.cancel(); return }
-      let head = data.flatMap { String(data: $0, encoding: .utf8) }?.split(separator: "\r\n", maxSplits: 1).first ?? ""
-      let parts = head.split(separator: " ")
-      var components: URLComponents?
-      if parts.count >= 2, parts[0] == "GET", let target = URLComponents(string: "http://127.0.0.1" + parts[1]),
-        target.path == Self.path { components = target }
+      let request = buffered + (data ?? Data())
+      if !complete, error == nil, request.count < Self.headerLimit, request.range(of: Self.headerEnd) == nil {
+        self.receiveHeader(connection, buffered: request)
+        return
+      }
+      let port = self.lock.withLock { self.listener?.port?.rawValue }
+      let components = port.flatMap { Self.callbackComponents(request, port: $0) }
       // A callback with another attempt's (or no) state is refused; the listener keeps waiting.
       let accepted = components.map { self.accept($0) } ?? false
       let status = components == nil ? "404 Not Found" : (accepted ? "200 OK" : "400 Bad Request")

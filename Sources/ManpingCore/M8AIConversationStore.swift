@@ -79,6 +79,18 @@ public final class AIConversationStore: @unchecked Sendable {
   private let lock = NSLock()
   private var owner: String
   private var generation: UInt64 = 0
+  /// A failed identity transaction keeps its cleanup obligation until a later switch commits.
+  fileprivate enum Cleanup: Equatable {
+    case keepAll, keepOnly(String), deleteAll
+
+    func including(_ other: Self) -> Self {
+      if self == .keepAll { return other }
+      if other == .keepAll || self == other { return self }
+      // Two different owners cannot both be the only owner retained.
+      return .deleteAll
+    }
+  }
+  private var pendingCleanup: Cleanup?
   /// 设置 › AI › 在本机保存回答与对话. Checked under the write lock, so once `setSaving(false)`
   /// returns no save of any request (running or not) can reach the database.
   private var saving = true
@@ -97,6 +109,7 @@ public final class AIConversationStore: @unchecked Sendable {
     if let url { try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path) }
     owner = Self.anonymous
     for sql in [
+      "PRAGMA secure_delete = ON",
       "CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)",
       "CREATE TABLE IF NOT EXISTS threads (id TEXT NOT NULL, owner TEXT NOT NULL, source_key TEXT NOT NULL, updated_at REAL NOT NULL, payload BLOB NOT NULL, PRIMARY KEY (owner, id))",
       "CREATE INDEX IF NOT EXISTS threads_source ON threads(owner, source_key, updated_at)",
@@ -110,28 +123,58 @@ public final class AIConversationStore: @unchecked Sendable {
 
   public var currentOwner: String { lock.withLock { owner } }
   public func ticket() -> Ticket { lock.withLock { Ticket(owner: owner, generation: generation) } }
-  public func isCurrent(_ ticket: Ticket) -> Bool { lock.withLock { ticket.owner == owner && ticket.generation == generation } }
+  public func isCurrent(_ ticket: Ticket) -> Bool { lock.withLock { accepts(ticket) } }
+
+  /// Called under the store lock.
+  private func accepts(_ ticket: Ticket) -> Bool {
+    pendingCleanup == nil && ticket.owner == owner && ticket.generation == generation
+  }
 
   /// Makes `newOwner` the readable owner. With `purgeOthers`, rows of every other owner are deleted
   /// (account switch); without, they only become unreadable (signed-out window before restore).
   public func switchOwner(to newOwner: String, purgeOthers: Bool) throws {
+    try switchOwner(to: newOwner, cleanup: purgeOthers ? .keepOnly(newOwner) : .keepAll, evenIfCurrent: purgeOthers)
+  }
+
+  fileprivate func switchOwner(to newOwner: String, cleanup: Cleanup, evenIfCurrent: Bool = false) throws {
     try lock.withLock {
-      guard newOwner != owner || purgeOthers else { return }
+      guard pendingCleanup != nil || newOwner != owner || evenIfCurrent else { return }
       generation &+= 1
+      let required = pendingCleanup?.including(cleanup) ?? cleanup
+      pendingCleanup = required
+      try transaction {
+        try setMeta("owner", newOwner)
+        try removeRows(required)
+      }
       owner = newOwner
-      try setMeta("owner", newOwner)
-      if purgeOthers {
-        try transaction {
-          for table in ["threads", "answers", "segments"] { try run("DELETE FROM \(table) WHERE owner <> ?", [.text(newOwner)]) }
-        }
+      pendingCleanup = nil
+      if required == .deleteAll { try? execute("VACUUM") }
+    }
+  }
+
+  private func removeRows(_ cleanup: Cleanup) throws {
+    for table in ["threads", "answers", "segments"] {
+      switch cleanup {
+      case .keepAll: return
+      case .keepOnly(let owner): try run("DELETE FROM \(table) WHERE owner <> ?", [.text(owner)])
+      case .deleteAll: try run("DELETE FROM \(table)", [])
       }
     }
   }
+
+  private func requireResolvedOwner() throws {
+    guard pendingCleanup == nil else { throw BiliError.dependency("AI 对话账号切换尚未完成") }
+  }
+
   /// Invalidates in-flight work, then removes every row of every owner.
   public func clearAll() throws {
     try lock.withLock {
+      try requireResolvedOwner()
       generation &+= 1
-      try transaction { for table in ["threads", "answers", "segments"] { try run("DELETE FROM \(table)", []) } }
+      try transaction { try removeRows(.deleteAll) }
+      // Deletion is already committed. Reclaim free pages when possible, without turning a
+      // successful clear into a failure if compaction is busy or cannot allocate temporary space.
+      try? execute("VACUUM")
     }
   }
   /// Follows the saving switch. Waits for a save already writing; every later save is refused.
@@ -140,6 +183,7 @@ public final class AIConversationStore: @unchecked Sendable {
 
   public func purge(olderThan cutoff: Date) throws {
     try lock.withLock {
+      try requireResolvedOwner()
       try transaction {
         try run("DELETE FROM threads WHERE updated_at < ?", [.real(cutoff.timeIntervalSince1970)])
         try run("DELETE FROM answers WHERE created_at < ?", [.real(cutoff.timeIntervalSince1970)])
@@ -149,10 +193,12 @@ public final class AIConversationStore: @unchecked Sendable {
   }
   public func usage() throws -> Usage {
     try lock.withLock {
+      try requireResolvedOwner()
       let sources = try scalar("SELECT COUNT(DISTINCT source_key) FROM threads WHERE owner = ?", [.text(owner)])
       let answers = try scalar("SELECT COUNT(*) FROM answers WHERE owner = ?", [.text(owner)])
       let pages = try scalar("PRAGMA page_count", []), size = try scalar("PRAGMA page_size", [])
-      return Usage(sources: sources, answers: answers, bytes: pages * size)
+      let free = try scalar("PRAGMA freelist_count", [])
+      return Usage(sources: sources, answers: answers, bytes: (pages - free) * size)
     }
   }
 
@@ -198,7 +244,7 @@ public final class AIConversationStore: @unchecked Sendable {
   enum Value { case text(String), real(Double), blob(Data) }
   private func read<T: Decodable>(_ ticket: Ticket, _ sql: String, _ values: [Value]) throws -> [T] {
     try lock.withLock {
-      guard ticket.owner == owner, ticket.generation == generation else { return [] }
+      guard accepts(ticket) else { return [] }
       var result: [T] = []
       try query(sql, values) { statement in
         guard let blob = sqlite3_column_blob(statement, 0) else { return }
@@ -213,7 +259,7 @@ public final class AIConversationStore: @unchecked Sendable {
   private func write(_ ticket: Ticket, saving needsSaving: Bool = false, _ sql: String, _ values: [Value]) throws -> Bool {
     if needsSaving, let hook = lock.withLock({ beforeSave }) { hook() }
     return try lock.withLock {
-      guard ticket.owner == owner, ticket.generation == generation, !needsSaving || saving else { return false }
+      guard accepts(ticket), !needsSaving || saving else { return false }
       try run(sql, values)
       return true
     }
@@ -284,19 +330,15 @@ public actor AIIdentityCoordinator {
   public init(store: AIConversationStore) { self.store = store }
   public func apply(mid: Int64?, state: AuthorizationState) throws {
     let next = AIConversationStore.owner(mid: mid)
-    let current = store.currentOwner
-    if next == current { if mid != nil { accountSeen = true }; return }
-    if mid == nil {
-      if accountSeen && state == .needsLogin {
-        try store.clearAll()
-        try store.switchOwner(to: next, purgeOthers: false)
-      } else {
-        try store.switchOwner(to: next, purgeOthers: false)
-      }
-      return
+    if mid != nil {
+      accountSeen = true
+      try store.switchOwner(to: next, cleanup: .keepOnly(next))
+    } else if accountSeen && state == .needsLogin {
+      try store.switchOwner(to: next, cleanup: .deleteAll, evenIfCurrent: true)
+      accountSeen = false
+    } else {
+      try store.switchOwner(to: next, cleanup: .keepAll)
     }
-    accountSeen = true
-    try store.switchOwner(to: next, purgeOthers: true)
   }
   /// Follows the service's identity events for the life of the returned task.
   public nonisolated func follow(_ service: BiliService) -> Task<Void, Never> {

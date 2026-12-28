@@ -35,6 +35,14 @@ public enum AppleLocalModel {
     return (instructions, prompt)
   }
 
+  /// A snapshot can extend the previous snapshot's final grapheme cluster.
+  /// Compare exact Unicode scalars rather than whole Characters to preserve that suffix.
+  static func snapshotDelta(previous: String, current: String) -> String {
+    let prefixCount = zip(previous.unicodeScalars, current.unicodeScalars)
+      .prefix { $0.0 == $0.1 }.count
+    return String(current.unicodeScalars.dropFirst(prefixCount))
+  }
+
   /// Streams text deltas of one answer.
   static func stream(_ conversation: AIConversationRequest) -> AsyncThrowingStream<String, Error> {
     let parts = prompt(for: conversation)
@@ -50,10 +58,8 @@ public enum AppleLocalModel {
           for try await snapshot in session.streamResponse(to: prompt) {
             try Task.checkCancellation()
             let text = snapshot.content
-            if text.hasPrefix(sent) {
-              let delta = String(text.dropFirst(sent.count))
-              if !delta.isEmpty, case .terminated = continuation.yield(delta) { throw CancellationError() }
-            }
+            let delta = snapshotDelta(previous: sent, current: text)
+            if !delta.isEmpty, case .terminated = continuation.yield(delta) { throw CancellationError() }
             sent = text
           }
           guard !sent.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { throw AIChatFailure.emptyResponse }

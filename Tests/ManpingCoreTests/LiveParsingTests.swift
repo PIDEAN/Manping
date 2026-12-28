@@ -16,6 +16,51 @@ final class LiveParsingTests: XCTestCase {
       uid: uid, user: "fixture", giftID: giftID, name: "gift", count: count, coinType: "gold",
       tid: tid)
   }
+  func testDirectJSONConversionMatchesLegacyRoundTrip() throws {
+    func legacy(_ object: Any?) -> LiveJSON {
+      guard let object, JSONSerialization.isValidJSONObject([object]),
+        let raw = try? JSONSerialization.data(withJSONObject: [object]),
+        let value = try? JSONDecoder().decode([LiveJSON].self, from: raw).first
+      else { return .null }
+      return value
+    }
+    let values: [Any?] = [
+      nil, NSNull(), true, false, 0, 1, NSNumber(value: true), NSNumber(value: 1),
+      "", "9007199254740993", "弹幕", Int64.min, Int64.max, UInt64.max,
+      Int64(9_007_199_254_740_993), 1.0, -0.0, -2.5, 0.125, 1e30, Double.leastNormalMagnitude,
+      9.223372036854775e18, -9.223372036854775e18, Float(0.1), Float(2.3e19),
+      2_193_188_848_485_177.5, -2_241_755_948_212_574.25,
+      NSDecimalNumber(string: "9007199254740993.25"),
+      NSDecimalNumber(string: "1e-90"), NSDecimalNumber.notANumber,
+      [true, 1, NSNull(), "mixed"] as [Any],
+      ["nested": ["array": [true, 1, NSNull(), Int64.max] as [Any]]],
+      try JSONSerialization.jsonObject(with: Data(#"{"id":9007199254740993,"n":1.0,"bool":true,"a":[null,1.25]}"#.utf8)),
+      Double.nan, Double.infinity, -Double.infinity, Date(), Data([1]),
+      [1, ["invalid": Double.nan]] as [Any], ["valid": 1, "invalid": Date()] as [String: Any],
+      [1: "non-string key"],
+    ]
+    for value in values {
+      XCTAssertEqual(LiveChatPacket.value(value), legacy(value), String(describing: value))
+    }
+    XCTAssertEqual(LiveChatPacket.value(Int64(9_007_199_254_740_993)), .integer(9_007_199_254_740_993))
+    XCTAssertEqual(LiveChatPacket.value(NSNumber(value: 1)), .integer(1))
+    XCTAssertEqual(LiveChatPacket.value(NSNumber(value: true)), .bool(true))
+    XCTAssertEqual(LiveChatPacket.value(["invalid": [1, Double.nan]]), .null)
+    var nestedArray: Any = 1
+    var nestedObject: Any = 1
+    for _ in 0..<510 {
+      nestedArray = [nestedArray]
+      nestedObject = ["key": nestedObject]
+    }
+    XCTAssertEqual(LiveChatPacket.value(nestedArray), legacy(nestedArray))
+    XCTAssertEqual(LiveChatPacket.value(nestedObject), legacy(nestedObject))
+    XCTAssertNotEqual(LiveChatPacket.value(nestedArray), .null)
+    XCTAssertNotEqual(LiveChatPacket.value(nestedObject), .null)
+    XCTAssertEqual(LiveChatPacket.value([nestedArray]), legacy([nestedArray]))
+    XCTAssertEqual(LiveChatPacket.value(["key": nestedObject]), legacy(["key": nestedObject]))
+    XCTAssertEqual(LiveChatPacket.value([nestedArray]), .null)
+    XCTAssertEqual(LiveChatPacket.value(["key": nestedObject]), .null)
+  }
   func testDanmakuMedalEmotesReplyAndTimestamp() throws {
     let extra: [String: Any] = [
       "id_str": "9007199254740993", "dm_type": 1, "emoticon_unique": "fixture-emote",

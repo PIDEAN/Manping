@@ -11,14 +11,16 @@ public struct ChatGPTPlanEndpoints: Sendable, Equatable {
   public var authorize: URL
   public var token: URL
   public var discovery: URL
+  public var issuer: String
   public var apiBase: URL
-  public init(authorize: URL, token: URL, discovery: URL, apiBase: URL) {
-    self.authorize = authorize; self.token = token; self.discovery = discovery; self.apiBase = apiBase
+  public init(authorize: URL, token: URL, discovery: URL, issuer: String, apiBase: URL) {
+    self.authorize = authorize; self.token = token; self.discovery = discovery; self.issuer = issuer; self.apiBase = apiBase
   }
   public static let production = ChatGPTPlanEndpoints(
     authorize: URL(string: "https://auth.openai.com/api/accounts/authorize")!,
     token: URL(string: "https://auth.openai.com/api/accounts/oauth/token")!,
     discovery: URL(string: "https://auth.openai.com/.well-known/openid-configuration")!,
+    issuer: "https://auth.openai.com",
     apiBase: URL(string: "https://api.openai.com/v1")!)
   /// The `resource` parameter must equal the Responses API base on every token request.
   public var resource: String { apiBase.absoluteString }
@@ -115,7 +117,7 @@ extension ChatGPTPlanRecord {
 
 public enum ChatGPTPlanError: Error, LocalizedError, Equatable, Sendable {
   case signInRequired, cancelled, denied, stateMismatch, registrationIncomplete, clientMismatch
-  case invalidIDToken, accountMismatch, scopeNotGranted, timedOut, network, server(Int), invalidResponse
+  case invalidIDToken, accountMismatch, scopeNotGranted, timedOut, network, server(Int), invalidResponse, randomnessUnavailable
   public var errorDescription: String? {
     switch self {
     case .signInRequired: "ChatGPT 登录已失效，请在 设置 › AI 中重新使用 ChatGPT 账号登录。"
@@ -130,6 +132,7 @@ public enum ChatGPTPlanError: Error, LocalizedError, Equatable, Sendable {
     case .network: "无法连接 ChatGPT 登录服务，请检查网络。"
     case .server(let status): "ChatGPT 登录服务返回错误（HTTP \(status)）。"
     case .invalidResponse: "ChatGPT 登录服务响应格式无效。"
+    case .randomnessUnavailable: "无法生成安全随机数，ChatGPT 登录已中止。"
     }
   }
 }
@@ -150,9 +153,16 @@ public struct ChatGPTPlanAccount: Sendable, Equatable {
 }
 
 public enum ChatGPTPlanPKCE {
-  public static func randomURLSafe(_ count: Int = 32) -> String {
+  public static func randomURLSafe(_ count: Int = 32) throws -> String {
+    try randomURLSafe(count, fill: secureRandomBytes)
+  }
+  static func secureRandomBytes(_ bytes: inout [UInt8]) -> OSStatus {
+    SecRandomCopyBytes(kSecRandomDefault, bytes.count, &bytes)
+  }
+  static func randomURLSafe(_ count: Int, fill: (inout [UInt8]) -> OSStatus) throws -> String {
+    guard count > 0 else { throw ChatGPTPlanError.randomnessUnavailable }
     var bytes = [UInt8](repeating: 0, count: count)
-    _ = SecRandomCopyBytes(kSecRandomDefault, count, &bytes)
+    guard fill(&bytes) == errSecSuccess else { throw ChatGPTPlanError.randomnessUnavailable }
     return base64URL(Data(bytes))
   }
   public static func challenge(for verifier: String) -> String { base64URL(Data(SHA256.hash(data: Data(verifier.utf8)))) }
@@ -186,9 +196,8 @@ public enum ChatGPTIDToken {
       header["alg"] as? String == "RS256",
       let payload = try? JSONSerialization.jsonObject(with: payloadData) as? [String: Any] else { throw ChatGPTPlanError.invalidIDToken }
     let key = try publicKey(jwks: jwks, kid: header["kid"] as? String)
-    var error: Unmanaged<CFError>?
     guard SecKeyVerifySignature(key, .rsaSignatureMessagePKCS1v15SHA256,
-      Data((parts[0] + "." + parts[1]).utf8) as CFData, signature as CFData, &error) else { throw ChatGPTPlanError.invalidIDToken }
+      Data((parts[0] + "." + parts[1]).utf8) as CFData, signature as CFData, nil) else { throw ChatGPTPlanError.invalidIDToken }
     let audiences: [String] = (payload["aud"] as? [String]) ?? ((payload["aud"] as? String).map { [$0] } ?? [])
     guard let iss = payload["iss"] as? String, iss == issuer, let sub = payload["sub"] as? String, !sub.isEmpty,
       audiences.contains(audience), let exp = (payload["exp"] as? NSNumber)?.doubleValue,
@@ -239,6 +248,7 @@ public actor ChatGPTPlanAuth {
   private let receiverFactory: @Sendable () -> any ChatGPTCallbackReceiving
   private let now: @Sendable () -> Date
   private let callbackTimeout: Duration
+  private let fillRandomBytes: @Sendable (inout [UInt8]) -> OSStatus
   private var refreshFlight: Task<ChatGPTPlanRecord, Error>?
   private var signInFlight: Task<ChatGPTPlanAccount, Error>?
   /// Bumped by sign-out. Sign-in and refresh capture it before awaiting the network and
@@ -249,6 +259,15 @@ public actor ChatGPTPlanAuth {
     endpoints: ChatGPTPlanEndpoints = .production,
     receiverFactory: @escaping @Sendable () -> any ChatGPTCallbackReceiving = { ChatGPTLoopbackReceiver() },
     now: @escaping @Sendable () -> Date = Date.init, callbackTimeout: Duration = .seconds(300)) {
+    self.init(store: store, transport: transport, endpoints: endpoints, receiverFactory: receiverFactory,
+      now: now, callbackTimeout: callbackTimeout, fillRandomBytes: ChatGPTPlanPKCE.secureRandomBytes)
+  }
+
+  init(store: any ChatGPTPlanStore, transport: any AIHTTPTransport, endpoints: ChatGPTPlanEndpoints,
+    receiverFactory: @escaping @Sendable () -> any ChatGPTCallbackReceiving,
+    now: @escaping @Sendable () -> Date = Date.init, callbackTimeout: Duration = .seconds(300),
+    fillRandomBytes: @escaping @Sendable (inout [UInt8]) -> OSStatus) {
+    self.fillRandomBytes = fillRandomBytes
     self.store = store; self.transport = transport; self.endpoints = endpoints
     self.receiverFactory = receiverFactory; self.now = now; self.callbackTimeout = callbackTimeout
   }
@@ -285,9 +304,10 @@ public actor ChatGPTPlanAuth {
     // A registration whose first code exchange failed is resumed, not registered again.
     let pending = try store.loadPendingClientID()
     let knownClient = previous?.clientID ?? pending
+    let state = try ChatGPTPlanPKCE.randomURLSafe(32, fill: fillRandomBytes)
+    let nonce = try ChatGPTPlanPKCE.randomURLSafe(32, fill: fillRandomBytes)
+    let verifier = try ChatGPTPlanPKCE.randomURLSafe(48, fill: fillRandomBytes)
     let host = try hostID()
-    let state = ChatGPTPlanPKCE.randomURLSafe(), nonce = ChatGPTPlanPKCE.randomURLSafe()
-    let verifier = ChatGPTPlanPKCE.randomURLSafe(48)
     let receiver = receiverFactory()
     defer { receiver.stop() }
     let redirect = try await receiver.start(expectedState: state)
@@ -415,9 +435,22 @@ public actor ChatGPTPlanAuth {
       if let rotated = tokens.refreshToken { revokeDetached(rotated, clientID: record.clientID) }
       throw ChatGPTPlanError.signInRequired
     }
+    if let idToken = tokens.idToken {
+      let discovery = try await discoveryDocument()
+      guard discovery.issuer == record.issuer else { throw ChatGPTPlanError.invalidIDToken }
+      let jwks = try await get(discovery.jwksURI)
+      let claims = try ChatGPTIDToken.verify(idToken, jwks: jwks, issuer: record.issuer,
+        audience: record.clientID, nonce: nil, now: now())
+      guard claims.subject == record.subject else { throw ChatGPTPlanError.accountMismatch }
+      // Discovery and JWKS introduce further suspension points before credentials can be stored.
+      guard attempt == session else {
+        if let rotated = tokens.refreshToken { revokeDetached(rotated, clientID: record.clientID) }
+        throw ChatGPTPlanError.signInRequired
+      }
+      record.idToken = idToken
+    }
     record.accessToken = tokens.accessToken
     if let rotated = tokens.refreshToken { record.refreshToken = rotated }
-    if let idToken = tokens.idToken { record.idToken = idToken }
     record.expiresAt = tokens.expiresIn.map { now().addingTimeInterval($0) }
     if !tokens.scopes.isEmpty { record.scopes = tokens.scopes }
     record.savedAt = now()
@@ -512,6 +545,7 @@ public actor ChatGPTPlanAuth {
       throw ChatGPTPlanError.server(status)
     }
     guard let object, let access = object["access_token"] as? String, !access.isEmpty else { throw ChatGPTPlanError.invalidResponse }
+    guard object["id_token"] == nil || object["id_token"] is String else { throw ChatGPTPlanError.invalidIDToken }
     let scopes = (object["scope"] as? String)?.split(separator: " ").map(String.init) ?? []
     return TokenResponse(accessToken: access, refreshToken: object["refresh_token"] as? String,
       idToken: object["id_token"] as? String, expiresIn: (object["expires_in"] as? NSNumber)?.doubleValue, scopes: scopes)
@@ -520,7 +554,8 @@ public actor ChatGPTPlanAuth {
   private func discoveryDocument() async throws -> Discovery {
     let data = try await get(endpoints.discovery)
     guard let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-      let issuer = object["issuer"] as? String, let jwks = (object["jwks_uri"] as? String).flatMap(URL.init(string:)),
+      let issuer = object["issuer"] as? String, issuer == endpoints.issuer,
+      let jwks = (object["jwks_uri"] as? String).flatMap(URL.init(string:)),
       Self.trusted(jwks) else { throw ChatGPTPlanError.invalidResponse }
     let revocation = (object["revocation_endpoint"] as? String).flatMap(URL.init(string:)).flatMap { Self.trusted($0) ? $0 : nil }
     return Discovery(issuer: issuer, jwksURI: jwks, revocation: revocation)

@@ -132,6 +132,20 @@ public enum BiliRoute {
   @TaskLocal public static var viaProxy = false
 }
 
+/// The runtime's local tunnel operations are kept behind a narrow boundary so their ordering
+/// can be exercised without starting a network connection.
+protocol ProxyTunnel: AnyObject, Sendable {
+  var port: UInt16 { get }
+  var isRunning: Bool { get }
+  var healthy: Bool { get }
+  var onRebuilt: (@Sendable (ShadowsocksTunnel.Config, UInt16) -> Void)? { get set }
+  func start(_ config: ShadowsocksTunnel.Config) throws -> UInt16
+  func stop()
+  func networkChanged(online: Bool)
+}
+
+extension ShadowsocksTunnel: ProxyTunnel {}
+
 /// Owns the proxy path: starts the Shadowsocks tunnel when needed and hands out URLSession
 /// configurations that go through the proxy. A configuration whose path is down points at a
 /// refusing local port, so proxied traffic fails instead of leaking out directly.
@@ -144,7 +158,10 @@ public final class ProxyRuntime: @unchecked Sendable {
   }
 
   private let lock = NSLock()
-  private let tunnel = ShadowsocksTunnel()
+  // Serialize the full apply/rebuild transaction, not just its state publication. Do not hold
+  // the state lock across tunnel.start/stop (which may wait for the tunnel queue).
+  private let applyLock = NSLock()
+  private let tunnel: ProxyTunnel
   private var settings = ProxySettings()
   private var secret: String?
   private var signature = ""
@@ -156,7 +173,10 @@ public final class ProxyRuntime: @unchecked Sendable {
   private var lastFailure = Date.distantPast
   public var onChange: (@Sendable () -> Void)?
 
-  public init() {
+  public convenience init() { self.init(tunnel: ShadowsocksTunnel()) }
+
+  init(tunnel: ProxyTunnel) {
+    self.tunnel = tunnel
     tunnel.onRebuilt = { [weak self] config, port in self?.tunnelRebuilt(config, port: port) }
   }
   deinit { tunnel.stop() }
@@ -189,57 +209,66 @@ public final class ProxyRuntime: @unchecked Sendable {
 
   /// Applies new settings. Only connection changes restart the tunnel; routing modes apply at once.
   public func apply(_ next: ProxySettings, secret nextSecret: String?) throws {
-    let nextSignature = next.connectionSignature(secret: nextSecret)
-    let wanted = Self.tunnelConfig(next, secret: nextSecret)
-    let restart: Bool = lock.withLock {
-      settings = next; secret = nextSecret
-      guard nextSignature != signature else { return false }
-      signature = nextSignature; failures = 0; tunnelConfig = wanted
-      return true
-    }
-    guard restart else { onChange?(); return }
-    var dictionary: [AnyHashable: Any]?
-    var startError: Error?
-    if next.isConfigured {
-      switch next.kind {
-      case .shadowsocks:
-        guard let wanted else { tunnel.stop(); break }
-        do {
-          let port = try tunnel.start(wanted)
-          dictionary = Self.socks(host: "127.0.0.1", port: Int(port), user: nil, password: nil)
-        } catch {
-          // The tunnel rebuilds itself; until then proxied traffic must fail, not go direct.
-          dictionary = Self.refusing
-          startError = error
+    let error: Error? = applyLock.withLock {
+      let nextSignature = next.connectionSignature(secret: nextSecret)
+      let wanted = Self.tunnelConfig(next, secret: nextSecret)
+      let restart: Bool = lock.withLock {
+        guard nextSignature != signature else { settings = next; secret = nextSecret; return false }
+        return true
+      }
+      guard restart else { return nil }
+      var dictionary: [AnyHashable: Any]?
+      var startError: Error?
+      if next.isConfigured {
+        switch next.kind {
+        case .shadowsocks:
+          if let wanted {
+            do {
+              let port = try tunnel.start(wanted)
+              dictionary = Self.socks(host: "127.0.0.1", port: Int(port), user: nil, password: nil)
+            } catch {
+              // The tunnel rebuilds itself; until then proxied traffic must fail, not go direct.
+              dictionary = Self.refusing
+              startError = error
+            }
+          } else { tunnel.stop() }
+        case .socks5:
+          tunnel.stop()
+          dictionary = Self.socks(host: next.host, port: next.port, user: next.username.isEmpty ? nil : next.username,
+            password: next.username.isEmpty ? nil : nextSecret)
+        case .http:
+          tunnel.stop()
+          dictionary = Self.http(host: next.host, port: next.port)
+        case .none:
+          tunnel.stop()
         }
-      case .socks5:
-        tunnel.stop()
-        dictionary = Self.socks(host: next.host, port: next.port, user: next.username.isEmpty ? nil : next.username,
-          password: next.username.isEmpty ? nil : nextSecret)
-      case .http:
-        tunnel.stop()
-        dictionary = Self.http(host: next.host, port: next.port)
-      case .none:
+      } else {
         tunnel.stop()
       }
-    } else {
-      tunnel.stop()
+      lock.withLock {
+        settings = next; secret = nextSecret; signature = nextSignature
+        failures = 0; tunnelConfig = wanted
+        proxyDictionary = dictionary; revision += 1
+      }
+      return startError
     }
-    lock.withLock {
-      // A newer apply already published its own path; this one must not replace it.
-      guard signature == nextSignature else { return }
-      proxyDictionary = dictionary; revision += 1
-    }
+    // An observer can call apply again; never invoke it under either runtime lock.
     onChange?()
-    if let startError { throw startError }
+    if let error { throw error }
   }
 
   /// A copy of `base` that goes through the proxy, or nil when no proxy is configured.
   public func configuration(_ base: URLSessionConfiguration) -> URLSessionConfiguration? {
-    guard let dictionary = lock.withLock({ proxyDictionary }) else { return nil }
+    configurationSnapshot(base).configuration
+  }
+
+  /// A single atomic path/revision snapshot for the cached transport.
+  func configurationSnapshot(_ base: URLSessionConfiguration) -> (revision: Int, configuration: URLSessionConfiguration?) {
+    let (revision, dictionary) = lock.withLock { (self.revision, proxyDictionary) }
+    guard let dictionary else { return (revision, nil) }
     let configuration = base.copy() as! URLSessionConfiguration
     configuration.connectionProxyDictionary = dictionary
-    return configuration
+    return (revision, configuration)
   }
 
   /// Consumers report proxied failures so HTTP/SOCKS proxies get the same health signal as the tunnel.
@@ -255,11 +284,15 @@ public final class ProxyRuntime: @unchecked Sendable {
   /// a newer configuration may already be running: only the entry of the wanted configuration
   /// that is still the live port is published (checked and published under one lock).
   func tunnelRebuilt(_ config: ShadowsocksTunnel.Config, port: UInt16) {
-    let published: Bool = lock.withLock {
-      guard settings.kind == .shadowsocks, config == tunnelConfig, port != 0, tunnel.port == port else { return false }
-      proxyDictionary = Self.socks(host: "127.0.0.1", port: Int(port), user: nil, password: nil)
-      revision += 1
-      return true
+    // The tunnel submits notices only after releasing its operation lock. Ordering here is
+    // applyLock → state lock → tunnel state lock, never the reverse.
+    let published: Bool = applyLock.withLock {
+      lock.withLock {
+        guard settings.kind == .shadowsocks, config == tunnelConfig, port != 0, tunnel.port == port else { return false }
+        proxyDictionary = Self.socks(host: "127.0.0.1", port: Int(port), user: nil, password: nil)
+        revision += 1
+        return true
+      }
     }
     if published { onChange?() }
   }
@@ -297,13 +330,35 @@ public final class ProxyRuntime: @unchecked Sendable {
 public final class ProxyAuthTransport: AuthTransport, @unchecked Sendable {
   private let runtime: ProxyRuntime
   private let lock = NSLock()
-  private var cached: (revision: Int, transport: IsolatedAuthTransport)?
-  public init(runtime: ProxyRuntime) { self.runtime = runtime }
+  // A send retains its lease before leaving the cache lock. Replacing the cache retires the
+  // old session when its last send finishes, even if that send has not created its task yet.
+  private final class SessionLease: Sendable {
+    let transport: IsolatedAuthTransport
+    let retire: @Sendable (IsolatedAuthTransport) -> Void
+    init(transport: IsolatedAuthTransport, retire: @escaping @Sendable (IsolatedAuthTransport) -> Void) {
+      self.transport = transport; self.retire = retire
+    }
+    deinit { retire(transport) }
+  }
+  private var cached: (revision: Int, lease: SessionLease)?
+  private let makeTransport: @Sendable (URLSessionConfiguration) -> IsolatedAuthTransport
+  private let retire: @Sendable (IsolatedAuthTransport) -> Void
+
+  public convenience init(runtime: ProxyRuntime) {
+    self.init(runtime: runtime, makeTransport: { IsolatedAuthTransport(configuration: $0) },
+      retire: { $0.finishTasksAndInvalidate() })
+  }
+
+  init(runtime: ProxyRuntime, makeTransport: @escaping @Sendable (URLSessionConfiguration) -> IsolatedAuthTransport,
+    retire: @escaping @Sendable (IsolatedAuthTransport) -> Void) {
+    self.runtime = runtime; self.makeTransport = makeTransport; self.retire = retire
+  }
 
   public func send(_ request: URLRequest) async throws -> AuthHTTPResponse {
-    guard let transport = current() else { throw BiliError.invalidResponse("代理未配置或不可用") }
+    guard let lease = current() else { throw BiliError.invalidResponse("代理未配置或不可用") }
+    defer { withExtendedLifetime(lease) {} }
     do {
-      let response = try await transport.send(request)
+      let response = try await lease.transport.send(request)
       runtime.noteSuccess()
       return response
     } catch {
@@ -312,15 +367,16 @@ public final class ProxyAuthTransport: AuthTransport, @unchecked Sendable {
     }
   }
 
-  private func current() -> IsolatedAuthTransport? {
-    let revision = runtime.currentRevision
-    return lock.withLock {
-      if let cached, cached.revision == revision { return cached.transport }
-      guard let configuration = runtime.configuration(.ephemeral) else { cached = nil; return nil }
+  private func current() -> SessionLease? {
+    lock.withLock {
+      let revision = runtime.currentRevision
+      if let cached, cached.revision == revision { return cached.lease }
+      let snapshot = runtime.configurationSnapshot(.ephemeral)
+      guard let configuration = snapshot.configuration else { cached = nil; return nil }
       configuration.timeoutIntervalForRequest = 20
-      let transport = IsolatedAuthTransport(configuration: configuration)
-      cached = (revision, transport)
-      return transport
+      let lease = SessionLease(transport: makeTransport(configuration), retire: retire)
+      cached = (snapshot.revision, lease)
+      return lease
     }
   }
 }

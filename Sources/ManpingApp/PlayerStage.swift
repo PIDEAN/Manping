@@ -170,15 +170,22 @@ enum StageAmbientRenderer {
   private static let width: CGFloat = 128
   /// About 60 pt on a 900 pt stage, at 128 px across.
   private static let sigma: Double = 8.5
+  // CIContext is thread-safe and expensive to create; reuse it across uncached covers.
+  static let context = CIContext(options: [.cacheIntermediates: false])
 
   nonisolated static func render(_ image: CGImage) -> CGImage? {
+    guard let output = filteredImage(image) else { return nil }
+    return context.createCGImage(output, from: output.extent)
+  }
+
+  nonisolated static func filteredImage(_ image: CGImage) -> CIImage? {
     let input = CIImage(cgImage: image)
     guard input.extent.width >= 1, input.extent.height >= 1 else { return nil }
     let scale = width / input.extent.width
     let small = input.transformed(by: CGAffineTransform(scaleX: scale, y: scale))
     let extent = small.extent.integral
     let dim = 0.35
-    let output = small.clampedToExtent()
+    return small.clampedToExtent()
       .applyingGaussianBlur(sigma: sigma)
       .applyingFilter("CIColorControls", parameters: [kCIInputSaturationKey: 1.25])
       .applyingFilter("CIColorMatrix", parameters: [
@@ -187,7 +194,6 @@ enum StageAmbientRenderer {
         "inputBVector": CIVector(x: 0, y: 0, z: dim, w: 0),
       ])
       .cropped(to: extent)
-    return CIContext(options: [.cacheIntermediates: false]).createCGImage(output, from: extent)
   }
 
   // A few recent covers, so going back to a page does not redo the work.

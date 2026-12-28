@@ -177,10 +177,29 @@ def power(binary, media_dir, output, label, rounds):
     print('PERF power report ' + str(path), flush=True)
 
 
-def run_app(binary, arguments, name, output, timeout):
+def navigation_complete(text):
+    traces = {'initial': '01', 'reload': '01', 'user-pause': '0101', 'user-resume': '1010'}
+    required = {('PAUSE', None), ('RESUME', None), ('LIVETEXT', None)}
+    required.update(('PAUSE_TRACE', phase) for phase in traces)
+    required.update((event, phase) for event in ('DELAYED_LOAD', 'DELAYED_RESUME')
+                    for phase in ('initial', 'reload', 'user-pause'))
+    for line in text.splitlines():
+        tokens = line.split()
+        if len(tokens) < 3 or tokens[:2] != ['PERF', 'navigation']:
+            continue
+        fields = dict(t.split('=', 1) for t in tokens[3:] if '=' in t)
+        if tokens[2] == 'PAUSE_TRACE' and fields.get('published') != traces.get(fields.get('phase')):
+            return False
+        if fields.get('result') == 'PASS':
+            required.discard((tokens[2], fields.get('phase')))
+    return not required
+
+
+def run_app(binary, arguments, name, output, timeout, *, navigation=False):
     log = output / (name + '.log')
     with log.open('w') as handle, (output / (name + '-cpu.csv')).open('w') as samples:
-        process = subprocess.Popen([str(binary), '--perf-fixture', *arguments], stdout=handle, stderr=handle)
+        env = dict(os.environ, MANPING_NAVIGATION_CHECK='1') if navigation else None
+        process = subprocess.Popen([str(binary), '--perf-fixture', *arguments], stdout=handle, stderr=handle, env=env)
         writer = csv.writer(samples)
         writer.writerow(['elapsed_s', 'cpu_percent', 'rss_kib'])
         start = time.monotonic()
@@ -205,7 +224,8 @@ def run_app(binary, arguments, name, output, timeout):
     for line in text.splitlines():
         if line.startswith('PERF '):
             print(line, flush=True)
-    if process.returncode != 0 or 'PERF complete' not in text or 'PERF FAIL' in text or 'result=FAIL' in text or 'actual_scroll=FAIL' in text:
+    if (process.returncode != 0 or 'PERF complete' not in text or 'PERF FAIL' in text or 'result=FAIL' in text
+            or 'actual_scroll=FAIL' in text or (navigation and not navigation_complete(text))):
         raise RuntimeError(name + ': incomplete diagnostic; see ' + str(log))
 
 
@@ -312,7 +332,7 @@ def main():
     parser.add_argument('--media-dir', type=Path, default=ROOT / '.build/perf-media')
     parser.add_argument('--output', type=Path, default=ROOT / '.build/performance')
     # `power` is separate from `all`: 1080p30 playback with the danmaku layer on, CPU and energy proxies.
-    parser.add_argument('--only', choices=['all', 'scroll', 'playback', 'stability', 'standalone', 'power'], default='all')
+    parser.add_argument('--only', choices=['all', 'scroll', 'playback', 'stability', 'standalone', 'power', 'navigation'], default='all')
     parser.add_argument('--power-label', default='current')
     parser.add_argument('--power-rounds', type=int, default=2)
     parser.add_argument('--power-compare', nargs=2, type=Path, metavar=('BEFORE_JSON', 'AFTER_JSON'),
@@ -346,6 +366,11 @@ def main():
     media_dir.mkdir(parents=True, exist_ok=True)
     if args.only == 'power':
         power(binary, media_dir, output, args.power_label, max(1, args.power_rounds))
+        return
+    if args.only == 'navigation':
+        media = generate_power_media(binary, media_dir, output)
+        run_app(binary, ['--perf-play-local', str(media), '--perf-source-fps', '30'],
+                'navigation', output, 100, navigation=True)
         return
     media = {codec: media_dir / ('testsrc2-' + codec + '-4k60.mp4') for codec in ['h264', 'hevc']}
     if args.generate_media:

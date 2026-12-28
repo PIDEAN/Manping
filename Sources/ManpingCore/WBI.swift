@@ -9,8 +9,10 @@ public enum WBI {
   ]
   public static func mixinKey(imageKey: String, subKey: String) throws -> String {
     let bytes = Array((imageKey + subKey).utf8)
-    guard bytes.count == 64 else { throw BiliError.invalidResponse("Invalid WBI keys") }
-    return String(bytes: table.prefix(32).map { bytes[$0] }, encoding: .utf8)!
+    guard bytes.count == 64, bytes.allSatisfy({ $0 < 128 }) else {
+      throw BiliError.invalidResponse("Invalid WBI keys")
+    }
+    return String(decoding: table.prefix(32).map { bytes[$0] }, as: UTF8.self)
   }
   public static func sign(
     _ values: [String: String], imageKey: String, subKey: String,

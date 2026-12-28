@@ -1,6 +1,7 @@
 import Foundation
 import Network
 import CryptoKit
+import Security
 
 /// 内置 Shadowsocks 客户端：在本机回环地址上开一个 SOCKS5 入口，每个连接经 AEAD 加密直连云服务器。
 /// 代理会话（URLSession 的 SOCKS 代理）直接指向这个入口。
@@ -92,9 +93,7 @@ public final class ShadowsocksTunnel: @unchecked Sendable {
         }
         if reuse { return port }
         teardown()
-        let params = NWParameters.tcp
-        params.requiredLocalEndpoint = .hostPort(host: "127.0.0.1", port: .any)
-        params.allowLocalEndpointReuse = true
+        let params = Self.listenerParameters()
         let l: NWListener
         do {
             l = try NWListener(using: params)
@@ -139,6 +138,14 @@ public final class ShadowsocksTunnel: @unchecked Sendable {
         t.resume()
         lock.withLock { maintainer = t }
         return p
+    }
+
+    static func listenerParameters() -> NWParameters {
+        let params = NWParameters.tcp
+        params.requiredLocalEndpoint = .hostPort(host: .ipv4(.loopback), port: .any)
+        params.allowLocalEndpointReuse = true
+        params.acceptLocalOnly = true
+        return params
     }
 
     public func stop() {
@@ -484,7 +491,7 @@ final class SSSession: @unchecked Sendable {
     private var dec: SSAEAD?
     private var downBuf = Data()           // 服务器方向待解密缓冲
     private var pendingLen: Int?           // 已解出、负载还没收齐的块长度
-    private var pendingUp = Data()         // 远端就绪前客户端发来的数据
+    private var upstream = SSUpstreamBuffer()
     private var targetHeader = Data()
     private var remoteReady = false
     private var headerSent = false
@@ -538,6 +545,7 @@ final class SSSession: @unchecked Sendable {
         client.receive(minimumIncompleteLength: 1, maximumLength: 4096) { [weak self] data, _, done, err in
             guard let self, !self.closed else { return }
             if let data, !data.isEmpty { self.inBuf += data }
+            if done { self.upstream.endInput() }
             if err != nil || (done && self.inBuf.count < n) { self.fail("SOCKS 握手中断"); return }
             self.need(n, then)
         }
@@ -576,12 +584,12 @@ final class SSSession: @unchecked Sendable {
             need(total) { [self] in
                 targetHeader = Data(inBuf[inBuf.startIndex + 3 ..< inBuf.startIndex + total])   // 类型 + 地址 + 端口
                 inBuf.removeFirst(total)
-                pendingUp = inBuf
+                upstream.append(inBuf)
                 inBuf = Data()
                 connectRemote()
                 // 先回应成功，客户端可立即发出 HTTP 请求（与服务器握手并行）
                 client.send(content: Data([5, 0, 0, 1, 0, 0, 0, 0, 0, 0]), completion: .contentProcessed { _ in })
-                pumpClient()
+                advanceUpstream()
             }
         }
     }
@@ -597,8 +605,8 @@ final class SSSession: @unchecked Sendable {
                 if case .failed(let e) = st { self.fail("服务器连接中断：\(e)") }
             }
             remoteReady = true
-            flushUp()
-            pumpRemote()
+            advanceUpstream()
+            if !closed { pumpRemote() }
             return
         }
         guard let r = ShadowsocksTunnel.makeRemote(config) else { fail("端口无效"); return }
@@ -610,8 +618,8 @@ final class SSSession: @unchecked Sendable {
             case .ready:
                 self.tunnel?.connected()
                 self.remoteReady = true
-                self.flushUp()
-                self.pumpRemote()
+                self.advanceUpstream()
+                if !self.closed { self.pumpRemote() }
             case .failed(let e):
                 self.tunnel?.connectFailed()
                 self.fail("连不上服务器：\(e)")
@@ -624,53 +632,61 @@ final class SSSession: @unchecked Sendable {
         r.start(queue: queue)
     }
 
+    /// All callbacks run on the tunnel queue. Both remote readiness and client receives
+    /// advance through here, so reads stay bounded and the final send completes before closing.
+    private func advanceUpstream() {
+        guard !closed else { return }
+        if remoteReady, !upstream.sending, !headerSent || !upstream.pending.isEmpty {
+            flushUp()
+            return
+        }
+        if upstream.shouldClose(remoteReady: remoteReady) { finish(nil); return }
+        pumpClient()
+    }
+
     /// 发送客户端数据（首次附带盐 + 目标地址）
-    /// then：本批数据交给系统发送完成后调用（上行背压：发完再读下一批）；没有要发的数据时立即调用
-    private func flushUp(then: (() -> Void)? = nil) {
-        guard remoteReady, let r = remote else { then?(); return }
+    private func flushUp() {
+        guard let r = remote else { finish(nil); return }
         do {
             var out = Data()
+            let pendingUp = upstream.beginSend()
             if !headerSent {
-                var salt = Data(count: config.cipher.keySize)
-                _ = salt.withUnsafeMutableBytes { SecRandomCopyBytes(kSecRandomDefault, config.cipher.keySize, $0.baseAddress!) }
+                let salt = try Self.makeSalt(size: config.cipher.keySize)
                 enc = SSAEAD(key: ShadowsocksTunnel.subkey(master: masterKey, salt: salt, size: config.cipher.keySize), cipher: config.cipher)
                 out += salt
                 out += try enc!.encryptChunks(targetHeader + pendingUp)
                 headerSent = true
-            } else if !pendingUp.isEmpty {
+            } else {
                 out += try enc!.encryptChunks(pendingUp)
             }
-            pendingUp = Data()
-            guard !out.isEmpty else { then?(); return }
             r.send(content: out, completion: .contentProcessed { [weak self] err in
-                if let err { self?.fail("发往服务器失败：\(err)"); return }
-                then?()
+                guard let self, !self.closed else { return }
+                if let err { self.fail("发往服务器失败：\(err)"); return }
+                self.upstream.finishSend()
+                self.advanceUpstream()
             })
         } catch {
             fail("加密失败：\(error)")
         }
     }
 
-    /// 客户端 → 服务器
+    static func makeSalt(size: Int, random: (Int, UnsafeMutableRawPointer) -> OSStatus = {
+        SecRandomCopyBytes(kSecRandomDefault, $0, $1)
+    }) throws -> Data {
+        var salt = Data(count: size)
+        let status = salt.withUnsafeMutableBytes { random(size, $0.baseAddress!) }
+        guard status == errSecSuccess else { throw ShadowsocksError.randomFailure }
+        return salt
+    }
+
+    /// Client → server. Limit each read to remaining capacity; once the buffer is full,
+    /// advanceUpstream resumes reading after the remote is ready and the send completes.
     private func pumpClient() {
-        client.receive(minimumIncompleteLength: 1, maximumLength: 65536) { [weak self] data, _, done, err in
+        guard let limit = upstream.beginReceive() else { return }
+        client.receive(minimumIncompleteLength: 1, maximumLength: limit) { [weak self] data, _, done, err in
             guard let self, !self.closed else { return }
-            if err != nil || done {
-                if let data, !data.isEmpty { self.pendingUp += data; self.flushUp() }
-                self.finish(nil)
-                return
-            }
-            guard let data, !data.isEmpty else { self.pumpClient(); return }
-            self.pendingUp += data
-            // 远端未就绪时先攒着（连接建立后统一发出）；就绪后等本批发完再读下一批
-            if self.remoteReady {
-                self.flushUp { [weak self] in
-                    guard let self, !self.closed else { return }
-                    self.pumpClient()
-                }
-            } else {
-                self.pumpClient()
-            }
+            self.upstream.finishReceive(data: data, complete: err != nil || done)
+            self.advanceUpstream()
         }
     }
 
@@ -720,6 +736,44 @@ final class SSSession: @unchecked Sendable {
     }
 }
 
+/// The upstream state machine is driven only on the session queue; it is deliberately
+/// independent of Network.framework callbacks so backpressure and EOF can be verified offline.
+struct SSUpstreamBuffer {
+    static let capacity = 256 * 1024
+    private(set) var pending = Data()
+    private(set) var sending = false
+    private var receiving = false
+    private var inputEnded = false
+
+    mutating func append(_ data: Data) { pending += data }
+    mutating func endInput() { inputEnded = true }
+
+    mutating func beginReceive() -> Int? {
+        guard !receiving, !sending, !inputEnded, pending.count < Self.capacity else { return nil }
+        receiving = true
+        return min(65_536, Self.capacity - pending.count)
+    }
+
+    mutating func finishReceive(data: Data?, complete: Bool) {
+        receiving = false
+        if let data { append(data) }
+        if complete { endInput() }
+    }
+
+    mutating func beginSend() -> Data {
+        sending = true
+        let data = pending
+        pending = Data()
+        return data
+    }
+
+    mutating func finishSend() { sending = false }
+
+    func shouldClose(remoteReady: Bool) -> Bool {
+        inputEnded && remoteReady && !sending && pending.isEmpty
+    }
+}
+
 /// Listener start-up result shared with the state handler (which runs on the tunnel queue).
 private final class StartupState: @unchecked Sendable {
     private let lock = NSLock()
@@ -735,4 +789,5 @@ private final class StartupState: @unchecked Sendable {
 public enum ShadowsocksError: Error, Equatable {
     case timeout
     case badFrame
+    case randomFailure
 }

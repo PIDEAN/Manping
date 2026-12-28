@@ -18,7 +18,7 @@ struct M5LiveCard: View {
       Button { openRoom() } label: {
         // A 16:9 box sized by the grid cell, like VideoCard; no GeometryReader per card.
         Color.clear.aspectRatio(16 / 9, contentMode: .fit)
-          .overlay { CachedImage(url: room.cover) }
+          .overlay { GridCover(url: room.cover) }
           .overlay(alignment: .topLeading) { LiveBadge(status: .live).padding(8) }
           .overlay(alignment: .bottomLeading) {
             if !room.subtitle.isEmpty { MediaBadge(text: room.subtitle).lineLimit(1).padding(8) }
@@ -32,7 +32,7 @@ struct M5LiveCard: View {
       HStack(alignment: .top, spacing: 10) {
         if room.avatar != nil || !recommendation {
           Button { if let mid = room.authorID, mid > 0 { openUser(mid) } } label: {
-            CachedImage(url: room.avatar).frame(width: 32, height: 32).clipShape(Circle())
+            Thumbnail(url: room.avatar, width: 32, height: 32).clipShape(Circle())
           }.buttonStyle(.plain).disabled((room.authorID ?? 0) <= 0).help(room.author)
         }
         Button { openRoom() } label: {
@@ -89,7 +89,7 @@ struct M5FollowLiveRow: View {
   var body: some View {
     Button { if let play { play(room.id) } else { openWeb() } } label: {
       HStack(spacing: 12) {
-        CachedImage(url: room.avatar).frame(width: 40, height: 40).clipShape(Circle())
+        Thumbnail(url: room.avatar, width: 40, height: 40).clipShape(Circle())
         VStack(alignment: .leading, spacing: 4) {
           Text(room.author).font(Theme.Font.caption).foregroundStyle(Theme.secondaryText(scheme)).lineLimit(1)
           Text(room.title).font(Theme.Font.body).foregroundStyle(Theme.text(scheme)).lineLimit(1)

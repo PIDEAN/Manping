@@ -168,7 +168,7 @@
     {
       "source": ".build/mpv-build/libmpv.2.dylib",
       "library": "libmpv.2.dylib",
-      "sha256": "0b0d1b802e023a215b177f61a9c5bef513a89c289042c5d76dc69aad82b9c443"
+      "sha256": "dbcbfd0e050361c3d511039d6f922d4e699c370090c84b66ce0af2ef75a6a739"
     },
     {
       "library": "libmujs.dylib",
@@ -319,7 +319,9 @@
       "mpv-coreaudio-device-change.patch": "769b218df220738cc1cf9f81cf696c16518c5dfe56a5ef028e33b22536e0e924",
       "mpv-0.41.0-deduplicate-quad-coordinates.patch": "106dd6766887aead29b8cb5e10cec44702d29cf841d5d371c1b82618be9e16c6",
       "mpv-0.41.0-renderer-compatibility.patch": "15f1c7022e15099c22b228e99b95588d21201a32343f3d0cf641baa538ee7d19",
-      "mpv-0.41.0-coreaudio-channel-layout.patch": "1c2716062b210322a5af4ac8e0824d58b1250c2331ce8da07d53515fe1bd2bb5"
+      "mpv-0.41.0-coreaudio-channel-layout.patch": "1c2716062b210322a5af4ac8e0824d58b1250c2331ce8da07d53515fe1bd2bb5",
+      "mpv-0.41.0-libmpv-swap-fences.patch": "05ad72178b3abda92584676ded4164c71b18bfcaf4c832157da72aaa151bd011",
+      "mpv-0.41.0-hidden-frames.patch": "61b3e6497004afb4872847fbd5f47f595dc5f88b3712c2f0f86b147ca5b65481"
     },
     "meson": "1.10.1",
     "options": [
@@ -332,9 +334,11 @@
       "-Dvapoursynth=disabled",
       "-Dmacos-cocoa-cb=disabled",
       "-Dvulkan=disabled",
-      "-Dswift-flags="
+      "-Dswift-flags=-target arm64-apple-macosx27.0",
+      "-Dobjc_link_args=['-Wl,-S']"
     ],
-    "librarySHA256": "0b0d1b802e023a215b177f61a9c5bef513a89c289042c5d76dc69aad82b9c443"
+    "macOSDeploymentTarget": "27.0",
+    "librarySHA256": "dbcbfd0e050361c3d511039d6f922d4e699c370090c84b66ce0af2ef75a6a739"
   },
   "biliKernelNuget": {
     "version": "0.0.2-preview2",

@@ -4,12 +4,13 @@ import SwiftUI
 struct M3FavoritesPage: View {
   @ObservedObject var model: AppModel
   @StateObject private var collection: CollectionActionsModel
+  @State private var sidebarResize = SidebarResizeState()
   @AppStorage("m3FavoriteSidebarWidth") private var storedWidth = 240.0
   @AppStorage("m3FavoriteSidebarHidden") private var sidebarHidden = false
   @State private var pendingAction: CollectionActionsModel.PendingAction?
   @State private var playbackError: String?
   @Environment(\.colorScheme) private var scheme
-  private var sidebarWidth: CGFloat { min(420, max(180, CGFloat(storedWidth))) }
+  private var sidebarWidth: CGFloat { CGFloat(sidebarResize.displayedWidth(storedWidth: storedWidth, range: 180...420)) }
   init(model: AppModel) {
     self.model = model
     _collection = StateObject(wrappedValue: CollectionActionsModel(model: model, page: .favorites))
@@ -18,7 +19,7 @@ struct M3FavoritesPage: View {
     HStack(spacing: 0) {
       if !sidebarHidden {
         sidebar.frame(width: sidebarWidth).transition(.move(edge: .leading).combined(with: .opacity))
-        SidebarResizeHandle(width: $storedWidth, range: 180...420)
+        SidebarResizeHandle(width: $storedWidth, resize: $sidebarResize, range: 180...420)
       }
       VStack(spacing: 0) {
         if let playbackError { InlineErrorText(message: playbackError).frame(maxWidth: .infinity, alignment: .leading).padding(.horizontal, 24).padding(.vertical, 8) }

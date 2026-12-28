@@ -1,4 +1,5 @@
 import AppKit
+import Combine
 import ManpingCore
 import OSLog
 import SwiftUI
@@ -107,6 +108,50 @@ private struct PlayerChromeFade: ViewModifier {
       .offset(y: shown || reduceMotion ? 0 : 6)
       .allowsHitTesting(shown)
       .animation(shown ? .easeOut(duration: 0.18) : .easeIn(duration: 0.3), value: shown)
+      .environment(\.playerChromeVisible, shown)
+  }
+}
+
+extension EnvironmentValues {
+  @Entry var playerChromeVisible = true
+}
+
+/// Holds the last visible value while the controls are hidden. Explicit cancellation matters
+/// because SwiftUI can keep an outgoing, animated view in the hierarchy after it fades out.
+@MainActor private final class PlayerChromeClockObservation: ObservableObject {
+  @Published private(set) var time: Double?
+  private var observation: AnyCancellable?
+
+  func update(clock: PlaybackClock, active: Bool) {
+    observation = nil
+    guard active else { return }
+    observation = clock.$time.sink { [weak self] time in
+      guard let self, self.time != time else { return }
+      self.time = time
+    }
+  }
+
+  func stop() { observation = nil }
+}
+
+/// Keeps the content (and its layout/identity) mounted for the chrome fade, but subscribes to
+/// position ticks only while visible. On reveal, use the current time rather than the frozen
+/// value from before the fade. Fixture overrides do not need the live clock subscription either.
+struct PlayerChromeClockReader<Content: View>: View {
+  let clock: PlaybackClock
+  var override: Double? = nil
+  @ViewBuilder var content: (Double) -> Content
+  @Environment(\.playerChromeVisible) private var visible
+  @StateObject private var observation = PlayerChromeClockObservation()
+  private var active: Bool { visible && override == nil }
+
+  var body: some View {
+    let frozen = observation.time ?? clock.time
+    content(override ?? (visible ? clock.time : frozen))
+      .onAppear { observation.update(clock: clock, active: active) }
+      .onChange(of: active) { _, active in observation.update(clock: clock, active: active) }
+      .onChange(of: ObjectIdentifier(clock)) { _, _ in observation.update(clock: clock, active: active) }
+      .onDisappear { observation.stop() }
   }
 }
 
@@ -119,12 +164,15 @@ struct PlayerControlPanel<Content: View>: View {
   let chrome: PlayerChromeState
   @ViewBuilder var content: Content
   var body: some View {
+    let shape = RoundedRectangle(cornerRadius: PlayerPanelLayout.radius, style: .continuous)
     VStack(spacing: 6) { content }
       .padding(.horizontal, PlayerPanelLayout.padding).padding(.top, 8).padding(.bottom, 10)
       .foregroundStyle(.white)
-      .glassEffect(.regular.tint(.black.opacity(0.3)), in: RoundedRectangle(cornerRadius: PlayerPanelLayout.radius, style: .continuous))
+      // Inactive windows lose most of the glass tint. Keep white controls legible over bright frames.
+      .background(.black.opacity(0.46), in: shape)
+      .glassEffect(.regular.tint(.black.opacity(0.3)), in: shape)
       .environment(\.colorScheme, .dark)
-      .onHover { chrome.setOverControls($0) }
+      .onHover { [weak chrome] in chrome?.setOverControls($0) }
       .padding(PlayerPanelLayout.inset)
   }
 }
@@ -212,15 +260,17 @@ struct DanmakuToggleButton: View {
   }
 }
 
-/// 「06:12 / 18:24」. Observes the clock on its own so only this text re-renders.
+/// 「06:12 / 18:24」. Observes the clock only while visible.
 struct PlayerTimeLabel: View {
-  @ObservedObject var clock: PlaybackClock
+  let clock: PlaybackClock
   let duration: Double
   var override: Double? = nil
   var body: some View {
-    Text(PlaybackTimeline.format(override ?? clock.time) + " / " + PlaybackTimeline.format(duration))
-      .font(Theme.Font.caption.monospacedDigit()).foregroundStyle(.white.opacity(0.86))
-      .lineLimit(1).fixedSize()
+    PlayerChromeClockReader(clock: clock, override: override) { time in
+      Text(PlaybackTimeline.format(time) + " / " + PlaybackTimeline.format(duration))
+        .font(Theme.Font.caption.monospacedDigit()).foregroundStyle(.white.opacity(0.86))
+        .lineLimit(1).fixedSize()
+    }
   }
 }
 
@@ -403,7 +453,7 @@ private struct PlayerVolumePanel: View {
       guard let window = NSApp.keyWindow ?? NSApp.windows.first(where: { $0.isVisible && $0.canBecomeMain }),
         let content = window.contentView else { return }
       // `.global` is relative to the hosting view that draws the page, which may sit inside the window.
-      func hosts(_ view: NSView) -> [NSView] {
+      @MainActor func hosts(_ view: NSView) -> [NSView] {
         (String(describing: type(of: view)).contains("HostingView") ? [view] : []) + view.subviews.flatMap(hosts)
       }
       let host = hosts(content).filter { $0.bounds.width >= frame.maxX && $0.bounds.height >= frame.maxY }
@@ -774,6 +824,26 @@ enum PlayerErrorText {
 enum PlayerPreferences {
   /// 显示 / 隐藏右侧栏 on the playback pages, kept across launches.
   static let sidebarHiddenKey = "Manping.playerSidebarHidden"
+}
+
+/// An explicitly requested fixture tab should be visible even when a previous demo hid the panel.
+/// Toggling it during the preview must not change the user's stored preference.
+@propertyWrapper
+struct PlaybackSidebarHidden: DynamicProperty {
+  @AppStorage(PlayerPreferences.sidebarHiddenKey) private var stored = false
+  @State private var preview = false
+  var projectedValue: Binding<Bool> {
+    #if DEBUG
+    if DebugUIFixtures.enabled && ProcessInfo.processInfo.arguments.contains("--ui-video-tab") {
+      return $preview
+    }
+    #endif
+    return $stored
+  }
+  var wrappedValue: Bool {
+    get { projectedValue.wrappedValue }
+    nonmutating set { projectedValue.wrappedValue = newValue }
+  }
 }
 
 /// The playback pages' last toolbar controls, after their own (分享…): 在独立窗口播放 and

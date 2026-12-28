@@ -35,6 +35,28 @@ private struct AIHangingTransport: AIHTTPTransport {
   }
 }
 
+/// Delivers the entire response in one callback, without a network connection.
+private final class AIBurstURLProtocol: URLProtocol {
+  static let lines = (0..<4_096).map { Data("data: 第\($0)行\n".utf8) }
+  static let longLine = Data(repeating: 65, count: 2_048)
+  static let longLineSuffix = Data("end\r\n".utf8)
+  static let tail = Data("trailing bytes".utf8)
+  static let expectedChunks = lines + [longLine, longLineSuffix, Data([10]), tail]
+
+  override class func canInit(with request: URLRequest) -> Bool { true }
+  override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+  override func startLoading() {
+    let response = HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: "HTTP/1.1",
+      headerFields: ["Content-Type": "text/event-stream"])!
+    client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+    var body = Data()
+    for chunk in Self.expectedChunks { body.append(chunk) }
+    client?.urlProtocol(self, didLoad: body)
+    client?.urlProtocolDidFinishLoading(self)
+  }
+  override func stopLoading() {}
+}
+
 final class M8AIChatTests: XCTestCase {
   private let secrets = AIProviderSecrets(key: "fixture-key", secret: "fixture-secret", codestralKey: "fixture-codestral")
   private static let openAIStream = Data("data: {\"choices\":[{\"delta\":{\"content\":\"你好\"}}]}\n\ndata: [DONE]\n\n".utf8)
@@ -42,6 +64,20 @@ final class M8AIChatTests: XCTestCase {
     var result = ""
     for try await chunk in stream { result += chunk }
     return result
+  }
+  func testURLSessionBurstIsLosslessWithSlowConsumer() async throws {
+    let transport = AIURLSessionTransport(protocolClasses: [AIBurstURLProtocol.self])
+    let response = try await transport.stream(URLRequest(url: URL(string: "https://fixture.invalid/burst")!))
+    defer { response.cancel() }
+    XCTAssertEqual(response.status, 200)
+    // Let an eager producer overflow a small queue before consuming anything.
+    try await Task.sleep(for: .milliseconds(100))
+    var received: [Data] = []
+    for try await chunk in response.chunks {
+      received.append(chunk)
+      if received.count.isMultiple(of: 32) { try await Task.sleep(for: .milliseconds(1)) }
+    }
+    XCTAssertEqual(received, AIBurstURLProtocol.expectedChunks)
   }
   func testAllRegisteredProvidersBuildOneUserPromptWithoutSending() throws {
     XCTAssertEqual(AIProvider.sourceProviders.count, 29)

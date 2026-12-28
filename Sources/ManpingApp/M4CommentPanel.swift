@@ -24,8 +24,9 @@ struct M4CommentPanel: View {
       }
       composer
     }.frame(width: 380).frame(maxHeight: .infinity).foregroundStyle(Theme.text(scheme))
+      .background(Theme.panel(scheme).opacity(0.9))
       .clipShape(RoundedRectangle(cornerRadius: Theme.Radius.lg, style: .continuous))
-      .floatingGlassPanel(readingTint: Theme.panel(scheme).opacity(0.82))
+      .floatingGlassPanel()
   }
   private var header: some View {
     HStack(spacing: 8) {

@@ -58,6 +58,8 @@ private actor FixtureAuthServer: AIHTTPTransport {
   var clientID = "oaiapp_fixture"
   var grantedScope = "openid profile email offline_access resource.invoke chatgpt.tokens.use.direct"
   var refreshError: String?
+  var refreshIDToken: String?
+  var discoveryIssuer: String?
   var refreshDelay: Duration = .zero
   var failCodeExchangeOnce = false
   private(set) var forms: [[String: String]] = []
@@ -67,6 +69,8 @@ private actor FixtureAuthServer: AIHTTPTransport {
   func setNonce(_ value: String?) { nonce = value }
   func set(scope: String) { grantedScope = scope }
   func set(refreshError: String?) { self.refreshError = refreshError }
+  func set(refreshIDToken: String?) { self.refreshIDToken = refreshIDToken }
+  func set(discoveryIssuer: String?) { self.discoveryIssuer = discoveryIssuer }
   func set(refreshDelay: Duration) { self.refreshDelay = refreshDelay }
   func failNextCodeExchange() { failCodeExchangeOnce = true }
   func refreshes() -> Int { refreshCount }
@@ -83,7 +87,7 @@ private actor FixtureAuthServer: AIHTTPTransport {
     }
     switch path {
     case "/.well-known/openid-configuration":
-      return Self.json(200, ["issuer": identity.issuer, "jwks_uri": "https://auth.fixture.invalid/jwks",
+      return Self.json(200, ["issuer": discoveryIssuer ?? identity.issuer, "jwks_uri": "https://auth.fixture.invalid/jwks",
         "revocation_endpoint": "https://auth.fixture.invalid/oauth/revoke"])
     case "/jwks": return AIHTTPStream(status: 200, chunks: Self.chunks(identity.jwks))
     case "/oauth/revoke": return Self.json(200, [:])
@@ -92,8 +96,10 @@ private actor FixtureAuthServer: AIHTTPTransport {
         refreshCount += 1
         try await Task.sleep(for: refreshDelay)
         if let refreshError { return Self.json(400, ["error": refreshError]) }
-        return Self.json(200, ["access_token": "access-\(refreshCount + 1)", "refresh_token": "refresh-\(refreshCount + 1)",
-          "expires_in": 3600, "scope": grantedScope])
+        var result: [String: Any] = ["access_token": "access-\(refreshCount + 1)", "refresh_token": "refresh-\(refreshCount + 1)",
+          "expires_in": 3600, "scope": grantedScope]
+        if let refreshIDToken { result["id_token"] = refreshIDToken }
+        return Self.json(200, result)
       }
       if failCodeExchangeOnce { failCodeExchangeOnce = false; return Self.json(400, ["error": "invalid_grant"]) }
       return Self.json(200, ["access_token": "access-1", "refresh_token": "refresh-1", "expires_in": 3600,
@@ -166,7 +172,24 @@ private let fixtureEndpoints = ChatGPTPlanEndpoints(
   authorize: URL(string: "https://auth.fixture.invalid/api/accounts/authorize")!,
   token: URL(string: "https://auth.fixture.invalid/oauth/token")!,
   discovery: URL(string: "https://auth.fixture.invalid/.well-known/openid-configuration")!,
+  issuer: "https://auth.fixture.invalid",
   apiBase: URL(string: "https://api.fixture.invalid/v1")!)
+
+private final class FixtureEntropy: @unchecked Sendable {
+  private let lock = NSLock()
+  private let failingCall: Int
+  private var calls: [Int] = []
+  init(failingCall: Int) { self.failingCall = failingCall }
+  var sizes: [Int] { lock.withLock { calls } }
+  func fill(_ bytes: inout [UInt8]) -> OSStatus {
+    lock.withLock {
+      calls.append(bytes.count)
+      if calls.count == failingCall { return errSecNotAvailable }
+      bytes = [UInt8](repeating: UInt8(calls.count), count: bytes.count)
+      return errSecSuccess
+    }
+  }
+}
 
 final class M10ChatGPTPlanTests: XCTestCase {
   private func makeAuth(_ browser: FixtureBrowser, store: ChatGPTPlanMemoryStore = ChatGPTPlanMemoryStore(),
@@ -183,10 +206,98 @@ final class M10ChatGPTPlanTests: XCTestCase {
     }
   }
 
-  func testPKCEMatchesRFC7636Vector() {
+  func testPKCEMatchesRFC7636Vector() throws {
     XCTAssertEqual(ChatGPTPlanPKCE.challenge(for: "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk"),
       "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM")
-    XCTAssertNotEqual(ChatGPTPlanPKCE.randomURLSafe(), ChatGPTPlanPKCE.randomURLSafe())
+    XCTAssertNotEqual(try ChatGPTPlanPKCE.randomURLSafe(), try ChatGPTPlanPKCE.randomURLSafe())
+  }
+
+  func testEntropyFailureStopsSignInBeforeListeningOrOpeningBrowser() async throws {
+    let identity = try FixtureIdentity()
+    for failingCall in 1...3 {
+      let server = FixtureAuthServer(identity: identity)
+      let store = ChatGPTPlanMemoryStore()
+      let entropy = FixtureEntropy(failingCall: failingCall)
+      let auth = ChatGPTPlanAuth(store: store, transport: server, endpoints: fixtureEndpoints, receiverFactory: {
+        XCTFail("Receiver must not be created after entropy failure")
+        return FixtureBrowser()
+      }, fillRandomBytes: entropy.fill)
+      do {
+        _ = try await auth.signIn { _ in XCTFail("Browser must not open after entropy failure") }
+        XCTFail("Sign-in must fail")
+      } catch { XCTAssertEqual(error as? ChatGPTPlanError, .randomnessUnavailable) }
+      XCTAssertEqual(entropy.sizes, Array([32, 32, 48].prefix(failingCall)))
+      XCTAssertNil(try store.loadHostID())
+      XCTAssertNil(try store.loadRecord())
+      let paths = await server.paths
+      XCTAssertTrue(paths.isEmpty)
+    }
+  }
+
+  func testDiscoveryRejectsUnexpectedIssuerBeforeUsingPublishedEndpoints() async throws {
+    let identity = try FixtureIdentity()
+    let server = FixtureAuthServer(identity: identity), browser = FixtureBrowser()
+    await server.set(discoveryIssuer: "https://other.fixture.invalid")
+    let store = ChatGPTPlanMemoryStore()
+    do {
+      _ = try await signIn(makeAuth(browser, store: store, server: server), browser: browser, server: server)
+      XCTFail("Unexpected discovery issuer")
+    } catch { XCTAssertEqual(error as? ChatGPTPlanError, .invalidResponse) }
+    XCTAssertNil(try store.loadRecord())
+    let paths = await server.paths
+    XCTAssertEqual(paths, ["/oauth/token", "/.well-known/openid-configuration"])
+  }
+
+  func testRefreshVerifiesReturnedIDTokenBeforeReplacingCredentials() async throws {
+    let identity = try FixtureIdentity()
+    let record = ChatGPTPlanRecord(issuer: identity.issuer, subject: "user-fixture", email: nil, clientID: "oaiapp_fixture",
+      hostID: "urn:uuid:fixture", idToken: identity.token(audience: "oaiapp_fixture", nonce: "n1"),
+      accessToken: "stale", refreshToken: "refresh-1", expiresAt: Date().addingTimeInterval(-5),
+      scopes: [ChatGPTPlanAuth.requiredScope], savedAt: Date())
+    let valid = identity.token(audience: record.clientID, nonce: nil)
+    let cases: [(String?, ChatGPTPlanError?)] = [
+      (nil, nil), (valid, nil), ("invalid", .invalidIDToken),
+      (identity.token(audience: "other-client", nonce: nil), .invalidIDToken),
+      (identity.token(subject: "other-user", audience: record.clientID, nonce: nil), .accountMismatch),
+    ]
+    for (token, expectedError) in cases {
+      let store = ChatGPTPlanMemoryStore(hostID: record.hostID, record: record)
+      let server = FixtureAuthServer(identity: identity)
+      await server.set(refreshIDToken: token)
+      do {
+        let access = try await makeAuth(FixtureBrowser(), store: store, server: server).accessToken()
+        XCTAssertNil(expectedError)
+        XCTAssertEqual(access, "access-2")
+        let refreshed = try XCTUnwrap(store.loadRecord())
+        XCTAssertEqual(refreshed.subject, record.subject)
+        XCTAssertEqual(refreshed.idToken, token ?? record.idToken)
+        XCTAssertEqual(refreshed.refreshToken, "refresh-2")
+      } catch {
+        XCTAssertNotNil(expectedError)
+        XCTAssertEqual(error as? ChatGPTPlanError, expectedError)
+        XCTAssertEqual(try store.loadRecord(), record)
+      }
+    }
+  }
+
+  func testLoopbackRequestParserRequiresOriginFormAndExactSingleHost() throws {
+    let port: UInt16 = 1455
+    let path = "/auth/callback?code=fixture&state=state"
+    func parse(_ target: String, _ headers: [String]) -> URLComponents? {
+      let request = (["GET \(target) HTTP/1.1"] + headers + ["", ""]).joined(separator: "\r\n")
+      return ChatGPTLoopbackReceiver.callbackComponents(Data(request.utf8), port: port)
+    }
+    let callback = try XCTUnwrap(parse(path, ["hOsT: 127.0.0.1:1455", "Accept: text/html"]))
+    XCTAssertEqual(callback.port, Int(port))
+    XCTAssertEqual(callback.path, ChatGPTLoopbackReceiver.path)
+    XCTAssertNil(parse(path, []))
+    XCTAssertNil(parse(path, ["Host: localhost:1455"]))
+    XCTAssertNil(parse(path, ["Host: 127.0.0.1:1456"]))
+    XCTAssertNil(parse(path, ["Host: 127.0.0.1:1455", "Host: 127.0.0.1:1455"]))
+    XCTAssertNil(parse("https://fixture.invalid" + path, ["Host: 127.0.0.1:1455"]))
+    XCTAssertNil(parse("*", ["Host: 127.0.0.1:1455"]))
+    XCTAssertNil(parse(path + "#fragment", ["Host: 127.0.0.1:1455"]))
+    XCTAssertNil(ChatGPTLoopbackReceiver.callbackComponents(Data("GET \(path) HTTP/1.1\r\nHost: 127.0.0.1:1455\r\n".utf8), port: port))
   }
 
   func testIDTokenVerificationChecksSignatureIssuerAudienceNonceAndExpiry() throws {

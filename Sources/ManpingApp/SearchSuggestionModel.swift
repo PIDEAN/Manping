@@ -14,7 +14,12 @@ struct M3SearchChoice: Identifiable, Equatable {
   @Published private(set) var trending: [SearchDiscoveryItem] = []
   /// True while a trending request is running; an empty result then shows a message, not a spinner.
   @Published private(set) var trendingLoading = false
+  @Published private(set) var trendingLoaded = false
+  @Published private(set) var trendingError: String?
+  @Published private(set) var identityRevision = 0
   @Published private(set) var isLoading = false
+  /// The last request finished with a list; an empty one then shows a message.
+  @Published private(set) var loaded = false
   @Published private(set) var error: String?
   @Published var selectedIndex = -1
   private let service: BiliService
@@ -26,6 +31,8 @@ struct M3SearchChoice: Identifiable, Equatable {
   private var hotGeneration = UUID()
   private var context: AuthSnapshot?
   private var hotContext: AuthSnapshot?
+  /// The keyword a submission is writing into the text field; that change is not typing.
+  private var submittedText: String?
   init(model: AppModel) {
     service = model.service
     let installation = InstallationIdentity.library
@@ -35,19 +42,52 @@ struct M3SearchChoice: Identifiable, Equatable {
     identityTask = Task { [weak self, service] in
       for await event in await service.identityEvents() {
         guard let self, !Task.isCancelled else { return }
-        if [self.context, self.hotContext].compactMap({ $0 }).contains(where: {
-          $0.epoch != event.epoch || $0.identityRevision != event.identityRevision
-        }) {
-          self.cancel(); self.trendingRequest?.cancel(); self.trendingRequest = nil; self.hotGeneration = UUID()
-          self.choices = []; self.trending = []; self.context = nil; self.hotContext = nil
-        }
+        self.identityChanged(to: event)
       }
     }
   }
   deinit { request?.cancel(); trendingRequest?.cancel(); identityTask?.cancel() }
-  func cancel() { generation = UUID(); request?.cancel(); request = nil; isLoading = false; selectedIndex = -1 }
+  /// The two lists are checked separately: one may already have been reloaded for the new identity.
+  private func identityChanged(to event: AuthIdentityEvent) {
+    func outdated(_ snapshot: AuthSnapshot?) -> Bool {
+      guard let snapshot else { return false }
+      return snapshot.epoch != event.epoch || snapshot.identityRevision != event.identityRevision
+    }
+    let clearChoices = outdated(context), clearHot = outdated(hotContext)
+    if clearChoices { cancel(); choices = []; loaded = false; context = nil }
+    if clearHot {
+      cancelTrending()
+      trending = []; trendingLoaded = false; trendingError = nil; hotContext = nil
+    }
+    if clearChoices || clearHot { identityRevision &+= 1 }
+  }
+  /// Stops the suggestion request. Loaded rows stay until the next `update`, so a list that is
+  /// closing keeps its content.
+  func cancel() {
+    generation = UUID(); request?.cancel(); request = nil
+    isLoading = false; error = nil; selectedIndex = -1
+  }
+  func cancelTrending() {
+    guard trendingRequest != nil else { return }
+    hotGeneration = UUID(); trendingRequest?.cancel(); trendingRequest = nil
+    trendingLoading = false
+  }
+  /// Call before writing `keyword` over `text` in the field, so the change does not ask for suggestions.
+  func willSubmit(_ keyword: String, replacing text: String) {
+    cancel(); submittedText = keyword == text ? nil : keyword
+  }
+  /// Handles a change of the field's text. Returns whether the suggestion list should be open.
+  func textChanged(_ text: String, editing: Bool, currentScopeName: String? = nil) -> Bool {
+    let submitted = submittedText == text
+    submittedText = nil
+    guard editing, !submitted else { cancel(); return false }
+    update(text, currentScopeName: currentScopeName)
+    return true
+  }
+  /// Reloads both parts of the empty search page.
+  func loadDiscovery() { update(""); loadTrending() }
   func update(_ keyword: String, currentScopeName: String? = nil) {
-    cancel(); choices = []; error = nil
+    cancel(); choices = []; loaded = false; context = nil
     let term = keyword.trimmingCharacters(in: .whitespacesAndNewlines)
     if let currentScopeName {
       choices = [M3SearchChoice(title: "全站", keyword: term, scope: .global),
@@ -57,11 +97,12 @@ struct M3SearchChoice: Identifiable, Equatable {
     let revision = generation; isLoading = true
     request = Task { [weak self] in
       guard let self else { return }
+      // A replaced request may still return late; only the current one touches the state.
+      defer { if generation == revision { request = nil; isLoading = false } }
       do {
         if !term.isEmpty { try await Task.sleep(for: .milliseconds(180)) }
         try Task.checkCancellation()
         let expected = await service.authSnapshot()
-        try Task.checkCancellation()
         guard generation == revision else { return }
         context = expected
         let results: [M3SearchChoice]
@@ -72,31 +113,32 @@ struct M3SearchChoice: Identifiable, Equatable {
           results = try await rpc.suggestions(keyword: term).map { M3SearchChoice(title: $0.title, keyword: $0.keyword, scope: .global) }
         }
         let current = await service.authSnapshot()
-        try Task.checkCancellation()
-        guard generation == revision, current.epoch == expected.epoch, current.identityRevision == expected.identityRevision else { return }
-        choices = results; isLoading = false
+        guard generation == revision, current.sameIdentity(as: expected) else { return }
+        choices = results; loaded = true
       } catch is CancellationError {} catch {
         guard generation == revision else { return }
-        self.error = error.localizedDescription; isLoading = false
+        // RPC errors carry no text for people.
+        self.error = error is BiliRPCError ? "搜索建议加载失败，请稍后重试。" : error.localizedDescription
       }
     }
   }
   func loadTrending() {
     guard trendingRequest == nil else { return }
     let revision = hotGeneration
-    error = nil; trendingLoading = true
+    trendingError = nil; trendingLoading = true
     trendingRequest = Task { [weak self] in
       guard let self else { return }
       defer { if hotGeneration == revision { trendingRequest = nil; trendingLoading = false } }
       do {
-        let expected = await service.authSnapshot(); hotContext = expected
+        let expected = await service.authSnapshot()
+        guard hotGeneration == revision else { return }
+        hotContext = expected
         let list = try await service.searchTrending()
         let current = await service.authSnapshot()
-        try Task.checkCancellation()
-        guard hotGeneration == revision, current.epoch == expected.epoch, current.identityRevision == expected.identityRevision else { return }
-        trending = list
+        guard hotGeneration == revision, current.sameIdentity(as: expected) else { return }
+        trending = list; trendingLoaded = true
       } catch is CancellationError {} catch {
-        if hotGeneration == revision { self.error = error.localizedDescription }
+        if hotGeneration == revision { trendingError = error.localizedDescription }
       }
     }
   }
@@ -119,6 +161,8 @@ struct M3SearchBox: View {
   var submit: (String, M3SearchScope) -> Void
   @State private var showingSuggestions = false
   @State private var showingHot = false
+  /// The full prompt does not fit; set from the field's width so the field itself is never replaced.
+  @State private var narrow = false
   @FocusState private var focused: Bool
   @Environment(\.colorScheme) private var scheme
   var body: some View {
@@ -127,23 +171,29 @@ struct M3SearchBox: View {
         Image(systemName: "magnifyingglass").font(.system(size: 13, weight: .medium))
           .foregroundStyle(Theme.secondaryText(scheme)).frame(width: 20, height: 28)
       }.buttonStyle(.plain).help("全站搜索")
-      TextField("搜索视频、番剧或 UP 主", text: $text, prompt: Text("搜索视频、番剧或 UP 主")).labelsHidden().textFieldStyle(.plain).focused($focused)
-        .onChange(of: text) { _, value in if suggestionsEnabled { suggestions.update(value, currentScopeName: currentScopeName) }; showingSuggestions = focused && suggestionsEnabled }
+      TextField("搜索视频、番剧或 UP 主", text: $text, prompt: Text(narrow ? "搜索" : "搜索视频、番剧或 UP 主")).labelsHidden().textFieldStyle(.plain).focused($focused)
+        .accessibilityLabel("搜索视频、番剧或 UP 主")
+        .onGeometryChange(for: Bool.self) { $0.size.width < 150 } action: { narrow = $0 }
+        .onChange(of: text) { _, value in
+          showingSuggestions = suggestions.textChanged(value, editing: focused && suggestionsEnabled, currentScopeName: currentScopeName)
+        }
         .onChange(of: focused) { _, value in
-          showingSuggestions = value && suggestionsEnabled
-          if value && suggestionsEnabled { suggestions.update(text, currentScopeName: currentScopeName) }
+          let open = value && suggestionsEnabled
+          showingSuggestions = open
+          if open { suggestions.update(text, currentScopeName: currentScopeName) } else { suggestions.cancel() }
         }
         .onSubmit {
-          if suggestionsEnabled, let selected = suggestions.selected { invoke(selected.keyword, selected.scope) }
+          if showingSuggestions, let selected = suggestions.selected { invoke(selected.keyword, selected.scope) }
           else { invoke(text, .global) }
         }
         .onMoveCommand { direction in
+          guard showingSuggestions else { return }
           if direction == .down { suggestions.moveSelection(1) }
           if direction == .up { suggestions.moveSelection(-1) }
         }
         .onExitCommand { showingSuggestions = false; suggestions.cancel() }
         .popover(isPresented: $showingSuggestions, arrowEdge: .bottom) { suggestionList }
-      Button { showingHot.toggle(); if showingHot { suggestions.loadTrending() } } label: {
+      Button { if showingHot { showingHot = false } else { openHot() } } label: {
         Image(systemName: "flame").font(.system(size: 13))
           .foregroundStyle(showingHot ? Theme.accentText(scheme) : Theme.secondaryText(scheme))
           .frame(width: 26, height: 26).contentShape(Circle())
@@ -155,13 +205,44 @@ struct M3SearchBox: View {
       .overlay(Capsule().strokeBorder(focused ? Theme.accent.opacity(0.8) : .clear, lineWidth: 1))
       .animation(Theme.hoverAnimation, value: focused)
       .onChange(of: focusRequest) { _, _ in focused = true }
-      .onChange(of: hotRequest) { _, _ in showingSuggestions = false; showingHot = true; suggestions.loadTrending() }
+      .onChange(of: hotRequest) { _, _ in openHot() }
+      .onChange(of: suggestionsEnabled) { _, enabled in
+        if !enabled { showingSuggestions = false; suggestions.cancel() }
+      }
+      .onChange(of: currentScopeName) { _, name in
+        if showingSuggestions { suggestions.update(text, currentScopeName: name) }
+      }
+      .onChange(of: suggestions.identityRevision) { _, _ in
+        if showingSuggestions { suggestions.update(text, currentScopeName: currentScopeName) }
+        if showingHot { suggestions.loadTrending() }
+      }
+      .onChange(of: showingHot) { _, showing in if !showing { suggestions.cancelTrending() } }
+      .onDisappear { suggestions.cancel(); suggestions.cancelTrending() }
+  }
+  private func openHot() {
+    showingSuggestions = false; suggestions.cancel()
+    showingHot = true; suggestions.loadTrending()
   }
   private var suggestionList: some View {
+    ScrollViewReader { proxy in
+      suggestionRows.onChange(of: suggestions.selected?.id) { _, id in
+        if let id { proxy.scrollTo(id) }
+      }
+    }.frame(width: 360).frame(maxHeight: 320)
+  }
+  private var suggestionRows: some View {
     ScrollView {
       VStack(alignment: .leading, spacing: 4) {
         if suggestions.isLoading { ProgressView().frame(maxWidth: .infinity).padding(12) }
-        if let error = suggestions.error { Text(error).font(Theme.Font.caption).padding(8) }
+        if let error = suggestions.error {
+          VStack(spacing: 8) {
+            Text(error).font(Theme.Font.caption)
+            Button("重试") { suggestions.update(text, currentScopeName: currentScopeName) }.buttonStyle(AppButtonStyle(size: .small))
+          }.frame(maxWidth: .infinity).padding(12)
+        } else if suggestions.loaded && suggestions.choices.isEmpty {
+          Text("没有相关建议").font(Theme.Font.caption).foregroundStyle(Theme.tertiaryText(scheme))
+            .frame(maxWidth: .infinity).padding(12)
+        }
         ForEach(Array(suggestions.choices.enumerated()), id: \.element.id) { index, choice in
           Button { invoke(choice.keyword, choice.scope) } label: {
             HStack {
@@ -174,16 +255,16 @@ struct M3SearchBox: View {
           }.buttonStyle(SidebarRowStyle(selected: index == suggestions.selectedIndex))
         }
       }.padding(6)
-    }.frame(width: 360).frame(maxHeight: 320)
+    }
   }
   private var hotList: some View {
     ScrollView {
       VStack(spacing: 0) {
         if suggestions.trendingLoading && suggestions.trending.isEmpty { ProgressView().padding(20) }
-        else if suggestions.trending.isEmpty && suggestions.error == nil {
+        else if suggestions.trending.isEmpty && suggestions.trendingError == nil {
           Text("暂时没有热搜").font(Theme.Font.caption).foregroundStyle(Theme.tertiaryText(scheme)).padding(20)
         }
-        if let error = suggestions.error {
+        if let error = suggestions.trendingError {
           Text(error).font(Theme.Font.caption).padding(12)
           Button("重试") { suggestions.loadTrending() }.buttonStyle(AppButtonStyle(size: .small))
         }
@@ -192,7 +273,7 @@ struct M3SearchBox: View {
             HStack(spacing: 12) {
               Text("\(item.position)").font(Theme.Font.caption.monospacedDigit()).fontWeight(item.position <= 3 ? .semibold : .regular)
                 .foregroundStyle(item.position <= 3 ? Theme.accentText(scheme) : Theme.tertiaryText(scheme)).frame(width: 22)
-              if let icon = item.icon { CachedImage(url: icon).frame(width: 16, height: 16) }
+              if let icon = item.icon { Thumbnail(url: icon, width: 16, height: 16) }
               Text(item.title).font(Theme.Font.body).lineLimit(1)
               Spacer()
             }.padding(.horizontal, 10).frame(height: 36)
@@ -203,7 +284,8 @@ struct M3SearchBox: View {
   }
   private func invoke(_ keyword: String, _ scope: M3SearchScope) {
     guard !keyword.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
+    suggestions.willSubmit(keyword, replacing: text)
     text = keyword; showingSuggestions = false; showingHot = false; focused = false
-    suggestions.cancel(); submit(keyword, scope)
+    submit(keyword, scope)
   }
 }

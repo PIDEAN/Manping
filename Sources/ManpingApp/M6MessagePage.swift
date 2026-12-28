@@ -86,7 +86,7 @@ struct M6MessagePage: View {
             ForEach(messages.sessions) { session in
               Button { Task { await messages.select(session) } } label: {
                 HStack(spacing: 10) {
-                  CachedImage(url: session.user.avatar).frame(width: 32, height: 32).clipShape(Circle())
+                  Thumbnail(url: session.user.avatar, width: 32, height: 32).clipShape(Circle())
                   VStack(alignment: .leading, spacing: 4) {
                     HStack {
                       Text(session.user.name).font(Theme.Font.body).lineLimit(1)
@@ -175,7 +175,7 @@ private struct M6NotificationCard: View {
         if let user = item.users.first {
           Button { onUser(user.id) } label: {
             HStack(spacing: 8) {
-              CachedImage(url: user.avatar).frame(width: 32, height: 32).clipShape(Circle())
+              Thumbnail(url: user.avatar, width: 32, height: 32).clipShape(Circle())
               Text(user.name).font(Theme.Font.headline)
             }
           }.buttonStyle(.plain)

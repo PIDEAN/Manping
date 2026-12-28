@@ -8,10 +8,15 @@ import zlib
 from unittest.mock import patch
 
 from debug_build_fingerprint import source_manifest, validate_build_record
-from live_check import capture_in_app, png_dimensions
+from live_check import capture_in_app, capture_labels, png_dimensions
 
 
 class LiveCheckTests(unittest.TestCase):
+    def test_multiple_queries_do_not_overwrite_or_expose_input(self):
+        pages = ["search:private words", "search", "search-2", "video:av100", "video:av200", "settings:ai"]
+        self.assertEqual(list(capture_labels(pages)),
+                         ["search", "search-2", "search-2-2", "video", "video-2", "settings-ai"])
+
     @staticmethod
     def png(width, height):
         def chunk(kind, payload):

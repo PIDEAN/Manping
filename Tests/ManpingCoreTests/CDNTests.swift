@@ -271,6 +271,7 @@ final class CDNTests: XCTestCase {
       XCTAssertEqual((response as? HTTPURLResponse)?.statusCode, 200)
       XCTAssertEqual(data.count, 32_768)
       XCTAssertEqual(relay.expiredStatus(for: [local]), 0, "an old expired URL must not poison a recovered stream")
+      XCTAssertNil(relay.recoveryDelivery(for: [local]), "a recent transport failure survives a successful retry")
       relay.stop()
     }
   }
@@ -295,11 +296,115 @@ final class CDNTests: XCTestCase {
       XCTAssertEqual(relay.expiredStatus(for: [video]), 0)
       XCTAssertEqual(relay.expiredStatus(for: [video, audio]), status,
         "successful video must not hide the separate expired audio source")
+      XCTAssertNil(relay.deliveredBytes(for: [video, audio]))
+      XCTAssertNil(relay.recoveryDelivery(for: [video, audio]))
       await fetcher.recoverAudio()
       let (audioData, audioResponse) = try await audioRequest.value
       XCTAssertEqual((audioResponse as? HTTPURLResponse)?.statusCode, 200)
       XCTAssertEqual(audioData.count, 32_768)
       XCTAssertEqual(relay.expiredStatus(for: [video, audio]), 0)
+    }
+  }
+
+  func testRelayCountsOnlyDeliveredBodiesForRegisteredSourcesAndReusesTheReadBudget() async throws {
+    let chunkSize = 4096
+    let fetcher = FakeFetcher(total: 8 * chunkSize) { _ in 0 }
+    let budget = RelayRetryBudget(seconds: 1)
+    let relay = MediaRelay(fetcher: fetcher, chunkSize: chunkSize)
+    try await relay.start()
+    defer { relay.stop() }
+    let session = URLSession(configuration: .ephemeral)
+    defer { session.invalidateAndCancel() }
+    let first = try XCTUnwrap(relay.register(sample, retryBudget: budget))
+    var head = URLRequest(url: first)
+    head.httpMethod = "HEAD"
+    _ = try await session.data(for: head)
+    XCTAssertEqual(relay.snapshot().totalBytes, chunkSize)
+    XCTAssertEqual(relay.deliveredBytes(for: [first]), 0)
+
+    var request = URLRequest(url: first)
+    request.setValue("bytes=100-131", forHTTPHeaderField: "Range")
+    let (body, _) = try await session.data(for: request)
+    XCTAssertEqual(body, FakeFetcher.bytes(100..<132))
+    for _ in 0..<100 {
+      if relay.snapshot().totalBytes >= 3 * chunkSize { break }
+      try await Task.sleep(for: .milliseconds(10))
+    }
+    try await assertRelayIdle(relay, fetcher: fetcher)
+    XCTAssertGreaterThanOrEqual(relay.snapshot().totalBytes, 3 * chunkSize)
+    XCTAssertEqual(relay.deliveredBytes(for: [first]), 32)
+
+    let second = try XCTUnwrap(relay.register(sample, retryBudget: budget))
+    budget.recordFailure(from: 0, to: 1)
+    let (cached, _) = try await session.data(for: request)
+    XCTAssertEqual(cached, body)
+    try await assertRelayIdle(relay, fetcher: fetcher)
+    XCTAssertEqual(relay.deliveredBytes(for: [first]), 64)
+    XCTAssertEqual(relay.deliveredBytes(for: [second]), 0)
+    XCTAssertEqual(relay.deliveredBytes(for: [first, second]), 64)
+    XCTAssertNil(relay.recoveryDelivery(for: [first, second]), "cached data cannot renew an exhausted budget")
+    request.setValue("bytes=30000-30031", forHTTPHeaderField: "Range")
+    let (_, response) = try await session.data(for: request)
+    XCTAssertEqual((response as? HTTPURLResponse)?.statusCode, 502)
+    XCTAssertEqual(relay.deliveredBytes(for: [first]), 64)
+    relay.unregister(keeping: [second])
+    XCTAssertNil(relay.deliveredBytes(for: [first]))
+    XCTAssertNil(relay.deliveredBytes(for: [first, second]))
+    XCTAssertEqual(relay.deliveredBytes(for: [second]), 0)
+  }
+
+  func testRecoveryDeliveryRequiresResidentAudioUnderItsOwnToken() async throws {
+    let chunk = 4096, total = 4096 * 2 + 37
+    let fetcher = FakeFetcher(total: total) { _ in 0 }
+    let relay = MediaRelay(fetcher: fetcher, chunkSize: chunk, cacheLimit: total)
+    try await relay.start()
+    defer { relay.stop() }
+    let video = try XCTUnwrap(relay.register(sample))
+    let audio = try XCTUnwrap(relay.register(sample))
+    let session = URLSession(configuration: .ephemeral)
+    defer { session.invalidateAndCancel() }
+    var head = URLRequest(url: audio)
+    head.httpMethod = "HEAD"
+    for index in 0...2 {
+      head.setValue("bytes=\(index * chunk)-", forHTTPHeaderField: "Range")
+      _ = try await session.data(for: head)
+    }
+    let before = try XCTUnwrap(relay.recoveryDelivery(for: [video, audio]))
+    XCTAssertEqual(before.map(\.bytes), [0, 0])
+    XCTAssertFalse(before[1].fullyCached, "HEAD only, even when the entire audio is cached")
+    let (data, _) = try await session.data(from: audio)
+    XCTAssertEqual(data.count, total)
+    try await assertRelayIdle(relay, fetcher: fetcher)
+    let after = try XCTUnwrap(relay.recoveryDelivery(for: [video, audio]))
+    XCTAssertEqual(after.map(\.bytes), [0, total])
+    XCTAssertTrue(after[1].fullyCached, "includes the exact short final chunk")
+    XCTAssertGreaterThan(after[1].lastSend, 0)
+    XCTAssertNil(relay.recoveryDelivery(for: [audio, audio]))
+    head = URLRequest(url: video)
+    head.httpMethod = "HEAD"
+    _ = try await session.data(for: head)
+    let evicted = try XCTUnwrap(relay.recoveryDelivery(for: [video, audio]))
+    XCTAssertFalse(evicted[1].fullyCached, "a cached video block cannot replace an evicted audio block")
+    relay.unregister(keeping: [video])
+    XCTAssertNil(relay.recoveryDelivery(for: [video, audio]))
+  }
+
+  func testRecoveryDeliveryRejectsPartialAndOversizedAudio() async throws {
+    for total in [8 * 4096, Int.max] {
+      let fetcher = FakeFetcher(total: total) { _ in 0 }
+      let relay = MediaRelay(fetcher: fetcher, chunkSize: 4096)
+      try await relay.start()
+      defer { relay.stop() }
+      let video = try XCTUnwrap(relay.register(sample))
+      let audio = try XCTUnwrap(relay.register(sample))
+      var request = URLRequest(url: audio)
+      request.setValue("bytes=0-63", forHTTPHeaderField: "Range")
+      let (body, _) = try await URLSession.shared.data(for: request)
+      XCTAssertEqual(body.count, 64)
+      try await assertRelayIdle(relay, fetcher: fetcher)
+      let tracks = try XCTUnwrap(relay.recoveryDelivery(for: [video, audio]))
+      XCTAssertEqual(tracks.map(\.bytes), [0, 64])
+      XCTAssertFalse(tracks[1].fullyCached)
     }
   }
 

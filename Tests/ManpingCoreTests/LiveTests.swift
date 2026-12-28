@@ -126,6 +126,39 @@ final class LiveTests: XCTestCase {
     ])
   }
 
+  func testCompressedPacketInflationLimit() throws {
+    let limit = 4 * 1024 * 1024
+    let exact = try Self.compressedHeartbeat(inflatedBytes: limit, popularity: 7)
+    XCTAssertEqual(LiveChatPacket.decode(exact).events, [.popularity(7)])
+
+    let control = LiveChatPacket.encode(.message, body: Data(#"{"cmd":"LIVE"}"#.utf8))
+    let oversized = try Self.compressedHeartbeat(inflatedBytes: limit + 1, popularity: 8)
+    XCTAssertTrue(LiveChatPacket.packets(control + oversized + control).isEmpty)
+    XCTAssertTrue(LiveChatPacket.decode(control + oversized + control).events.isEmpty)
+  }
+
+  func testCompressedFrameInflationBudgetIncludesSiblingPackets() throws {
+    let limit = 4 * 1024 * 1024
+    let first = try Self.compressedHeartbeat(inflatedBytes: limit, popularity: 1)
+    let second = try Self.compressedHeartbeat(inflatedBytes: limit, popularity: 2)
+    XCTAssertEqual(LiveChatPacket.decode(first + second).events, [.popularity(1), .popularity(2)])
+
+    let third = try Self.compressedHeartbeat(inflatedBytes: 20, popularity: 3)
+    XCTAssertTrue(LiveChatPacket.packets(first + second + third).isEmpty)
+  }
+
+  func testCompressedFrameInflationBudgetIncludesNestedPackets() throws {
+    let limit = 4 * 1024 * 1024
+    let inner = try Self.compressedHeartbeat(inflatedBytes: limit, popularity: 2)
+    let outer = LiveChatPacket.encode(.message, body: try Self.zlib(inner), version: 2)
+    let control = LiveChatPacket.encode(.message, body: Data(#"{"cmd":"LIVE"}"#.utf8))
+    XCTAssertEqual(LiveChatPacket.decode(control + outer).events, [.liveStarted, .popularity(2)])
+
+    let first = try Self.compressedHeartbeat(inflatedBytes: limit, popularity: 1)
+    XCTAssertTrue(LiveChatPacket.packets(first + outer).isEmpty)
+    XCTAssertTrue(LiveChatPacket.decode(control + first + outer).events.isEmpty)
+  }
+
   func testTruncatedFramesAreIgnored() {
     let packet = LiveChatPacket.encode(.message, body: Data(#"{"cmd":"LIVE"}"#.utf8))
     XCTAssertEqual(LiveChatPacket.decode(packet).events, [.liveStarted])
@@ -167,6 +200,13 @@ final class LiveTests: XCTestCase {
   // MARK: Helpers
 
   private static func bigEndian(_ value: UInt32) -> [UInt8] { withUnsafeBytes(of: value.bigEndian) { Array($0) } }
+
+  private static func compressedHeartbeat(inflatedBytes: Int, popularity: UInt32) throws -> Data {
+    var body = Data(bigEndian(popularity))
+    body.append(Data(repeating: 0, count: inflatedBytes - 20))
+    let packet = LiveChatPacket.encode(.heartbeatReply, body: body)
+    return LiveChatPacket.encode(.message, body: try zlib(packet), version: 2)
+  }
 
   /// RFC 1950 wrapper around Foundation's raw deflate.
   private static func zlib(_ data: Data) throws -> Data {

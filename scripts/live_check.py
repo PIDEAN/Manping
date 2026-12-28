@@ -86,6 +86,21 @@ def capture_in_app(argv, app, snapshot, destination, wait, env=None, timeout=Non
                     process.kill(); process.wait()
             state.unlink(missing_ok=True)
 
+def capture_labels(pages):
+    """Keep each route's capture, even for two searches or two videos in the same run."""
+    used = set()
+    for page in pages:
+        label = page.replace(":", "-") if page.startswith(("anime:", "cinema:", "moment:", "article:", "messages:", "settings:", "downloads:")) else page.split(":", 1)[0]
+        base = re.sub(r"[^a-zA-Z0-9_-]", "-", label)
+        label = base
+        suffix = 1
+        while label.lower() in used:
+            suffix += 1
+            label = f"{base}-{suffix}"
+        used.add(label.lower())
+        yield label
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--app", type=Path, default=ROOT / ".build/ui/满屏 Debug.app")
@@ -151,9 +166,8 @@ def main():
         probe = Path(temporary) / "window.swift"
         probe.write_text(WINDOW_PROBE)
         env = dict(os.environ, DEVELOPER_DIR="/Applications/Xcode.app/Contents/Developer")
-        for index, page in enumerate(pages, 1):
-            label = page.replace(":", "-") if page.startswith(("anime:", "cinema:", "moment:", "article:", "messages:", "settings:", "downloads:")) else page.split(":", 1)[0]
-            destination = output / (re.sub(r"[^a-zA-Z0-9_-]", "-", label) + ".png")
+        for index, (page, label) in enumerate(zip(pages, capture_labels(pages)), 1):
+            destination = output / (label + ".png")
             mini = args.mini and page.startswith("video:")
             argv = [str(binary), "--ui-page", page, "--ui-theme", args.theme,
                 "--ui-window-size", str(args.window_size[0]), str(args.window_size[1])]
@@ -193,11 +207,12 @@ def main():
                     if process.poll() is not None or time.monotonic() >= deadline:
                         raise RuntimeError("window unavailable")
                     time.sleep(.1)
-                # A build launched from a script may stay in the background (Stage Manager then
-                # shows only a thumbnail of its window); bring it to the front before capturing.
-                subprocess.run(["osascript", "-e", "tell application \"System Events\" to set frontmost of "
-                    f"(first process whose unix id is {process.pid}) to true"],
-                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                # Quiet diagnostics order their own click-through window without stealing focus.
+                # A normal launch may need activation to avoid a Stage Manager thumbnail.
+                if "--ui-quiet" not in argv:
+                    subprocess.run(["osascript", "-e", "tell application \"System Events\" to set frontmost of "
+                        f"(first process whose unix id is {process.pid}) to true"],
+                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
                 time.sleep(args.wait)
                 if process.poll() is not None:
                     raise RuntimeError("app exited")

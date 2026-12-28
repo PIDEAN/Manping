@@ -15,7 +15,7 @@ struct PGCPlayerPage: View {
   @State private var networkShown = CDNPanel.debugOpen
   @State private var scrubbing = false
   @State private var stageWidth: CGFloat = 900
-  @AppStorage(PlayerPreferences.sidebarHiddenKey) private var sidebarHidden = false
+  @PlaybackSidebarHidden private var sidebarHidden: Bool
   /// Full screen: the picture fills the window; the right column's own setting is kept.
   @Environment(\.immersivePlayback) private var immersive
   @State private var tab: Tab = .info
@@ -176,6 +176,7 @@ struct PGCPlayerPage: View {
           if model.appSettings.bool(.bottomProgress) {
             PlaybackProgressBar(clock: player.clock, duration: duration, override: playback.usesFixtures ? playback.fixturePosition : nil)
               .opacity(controlsShown ? 0 : 1).animation(.easeOut(duration: 0.2), value: controlsShown)
+              .environment(\.playerChromeVisible, !controlsShown)
           }
           controls.playerChromeFade(controlsShown)
         }
@@ -201,8 +202,9 @@ struct PGCPlayerPage: View {
     return PlayerControlPanel(chrome: chrome) {
       PlaybackTimeline(clock: player.clock, duration: duration, override: playback.usesFixtures ? playback.fixturePosition : nil,
         enabled: playback.manifest != nil || playback.usesFixtures, preview: videoShot,
-        density: player.timeline.density(duration: duration), chapters: chapters, markers: model.aiMarks(for: model.aiMediaKey),
-        bufferedAhead: { [player] in player.bufferedAhead }, scrubbing: { scrubbing = $0 }) { playback.seek($0) }
+        density: player.danmakuDensity(duration: duration), chapters: chapters, markers: model.aiMarks(for: model.aiMediaKey),
+        bufferedAhead: { [weak player] in player?.bufferedAhead ?? 0 },
+        scrubbing: { [state = $scrubbing] in state.wrappedValue = $0 }) { [weak playback] in playback?.seek($0) }
       PlayerBarRow(model: model, player: player, layout: layout, page: barPage, cdn: model.cdn,
         danmakuShown: $danmakuSettingsShown, networkShown: $networkShown, volumeShown: $volumeShown,
         composeShown: $composeShown,
@@ -434,7 +436,7 @@ struct PGCPlayerPage: View {
   private func episodeButton(_ episode: PGCEpisode) -> some View {
     Button { playback.selectEpisode(episode) } label: {
       HStack(alignment: .top, spacing: 10) {
-        CachedImage(url: episode.cover ?? playback.details?.season.cover).frame(width: 112, height: 63)
+        Thumbnail(url: episode.cover ?? playback.details?.season.cover, width: 112, height: 63)
           .clipShape(RoundedRectangle(cornerRadius: Theme.Radius.sm, style: .continuous))
           .overlay(alignment: .bottomTrailing) { MediaBadge(text: clock(Double(episode.duration))).padding(4) }
         VStack(alignment: .leading, spacing: 4) {
@@ -454,7 +456,7 @@ struct PGCPlayerPage: View {
       ForEach(playback.details?.seasons ?? []) { season in
         Button { Task { await playback.load(PGCSelection(seasonID: season.id)) } } label: {
           HStack(spacing: 12) {
-            CachedImage(url: season.cover).frame(width: 54, height: 72)
+            Thumbnail(url: season.cover, width: 54, height: 72)
               .clipShape(RoundedRectangle(cornerRadius: Theme.Radius.sm, style: .continuous))
             Text(season.title).font(Theme.Font.body).lineLimit(2).frame(maxWidth: .infinity, alignment: .leading)
           }.padding(6)

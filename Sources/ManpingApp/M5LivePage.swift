@@ -1,14 +1,27 @@
 import ManpingCore
 import SwiftUI
 
+enum LiveAreaLayout {
+  static func needsMenu(width: CGFloat, main: Double, child: Double) -> Bool {
+    let sidebar = min(360, max(180, main)) + min(320, max(150, child)) + 14
+    return width - sidebar < Theme.gridMinimum * 2 + Theme.gridSpacing + Theme.gridPadding * 2
+  }
+}
+
 struct M5LivePage: View {
   @ObservedObject var model: AppModel
   @StateObject private var discovery: LiveDiscoveryModel
+  @State private var mainResize = SidebarResizeState()
+  @State private var childResize = SidebarResizeState()
   @AppStorage("m5LiveMainWidth") private var mainWidth = 240.0
   @AppStorage("m5LiveChildWidth") private var childWidth = 200.0
   @AppStorage("m5LiveSidebarHidden") private var sidebarHidden = false
   @State private var showsFollowing = false
-  @Environment(\.browsingPageActive) private var browsingPageActive
+  @State private var viewportWidth: CGFloat = 0
+  // Only the completed drag changes this decision. Do not remove the handle during a drag.
+  private var compactAreas: Bool {
+    LiveAreaLayout.needsMenu(width: viewportWidth, main: mainWidth, child: childWidth)
+  }
   @Environment(\.colorScheme) private var scheme
   private var showsChildren: Bool { !sidebarHidden && !discovery.children.isEmpty }
   init(model: AppModel) {
@@ -17,18 +30,19 @@ struct M5LivePage: View {
   var body: some View {
     HStack(spacing: 0) {
       if !sidebarHidden {
-        mainSidebar.frame(width: min(360, max(180, mainWidth))).transition(.move(edge: .leading).combined(with: .opacity))
-        SidebarResizeHandle(width: $mainWidth, range: 180...360)
+        mainSidebar.frame(width: mainResize.displayedWidth(storedWidth: mainWidth, range: 180...360)).transition(.move(edge: .leading).combined(with: .opacity))
+        SidebarResizeHandle(width: $mainWidth, resize: $mainResize, range: 180...360)
       }
-      if showsChildren {
-        childSidebar.frame(width: min(320, max(150, childWidth)))
-        SidebarResizeHandle(width: $childWidth, range: 150...320)
+      if showsChildren && !compactAreas {
+        childSidebar.frame(width: childResize.displayedWidth(storedWidth: childWidth, range: 150...320))
+        SidebarResizeHandle(width: $childWidth, resize: $childResize, range: 150...320)
       }
       VStack(spacing: 0) {
-        if !discovery.tags.isEmpty && !discovery.isRecommendation { tagBar }
+        if !discovery.isRecommendation && (!discovery.tags.isEmpty || (showsChildren && compactAreas)) { tagBar }
         results
       }.frame(maxWidth: .infinity, maxHeight: .infinity)
     }.foregroundStyle(Theme.text(scheme))
+      .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { viewportWidth = $0 }
       .pageToolbar(title: "直播", subtitle: discovery.title, refreshing: discovery.isLoading && !discovery.rooms.isEmpty,
         refresh: { Task { await discovery.refresh() } }) { headerControls }
       .task(id: model.refreshToken) {
@@ -81,7 +95,7 @@ struct M5LivePage: View {
           ForEach(discovery.children) { partition in
             Button { Task { await discovery.selectArea(partition.id) } } label: {
               HStack(spacing: 8) {
-                CachedImage(url: partition.cover).frame(width: 20, height: 20).clipShape(RoundedRectangle(cornerRadius: Theme.Radius.xs, style: .continuous))
+                Thumbnail(url: partition.cover, width: 20, height: 20).clipShape(RoundedRectangle(cornerRadius: Theme.Radius.xs, style: .continuous))
                 Text(partition.title).font(Theme.Font.body).lineLimit(1)
                 Spacer(minLength: 0)
               }.padding(.horizontal, 10).frame(height: Theme.rowHeight)
@@ -93,6 +107,17 @@ struct M5LivePage: View {
   }
   private var tagBar: some View {
     PageFilterBar {
+      if compactAreas && showsChildren {
+        Menu {
+          ForEach(discovery.children) { partition in
+            Button { Task { await discovery.selectArea(partition.id) } } label: {
+              if discovery.areaID == partition.id { Label(partition.title, systemImage: "checkmark") }
+              else { Text(partition.title) }
+            }
+          }
+        } label: { MenuLabel(title: discovery.selectedArea?.title ?? "子分区") }
+        .appMenuStyle().lineLimit(1).help("选择直播子分区")
+      }
       ScrollView(.horizontal, showsIndicators: false) {
         HStack(spacing: 6) {
           ForEach(discovery.tags) { tag in
@@ -133,9 +158,6 @@ struct M5LivePage: View {
           LazyVGrid(columns: [GridItem(.adaptive(minimum: Theme.gridMinimum), spacing: Theme.gridSpacing)], spacing: Theme.gridSpacing) {
             ForEach(discovery.rooms) { room in
               M5LiveCard(room: room, recommendation: discovery.isRecommendation, play: model.openLiveRoom, watch: model.openLive) { mid in model.openOverlay(.userSpace(mid)) }
-                .onAppear {
-                  if browsingPageActive, room.id == discovery.rooms.last?.id, discovery.error == nil { Task { await discovery.loadNext() } }
-                }
             }
           }.cardGridContent().padding(Theme.gridPadding)
           if let error = discovery.error {
@@ -147,6 +169,9 @@ struct M5LivePage: View {
             LoadMoreFooter(isLoading: discovery.isLoading, autoLoad: false) { Task { await discovery.loadNext() } }
           }
         }.cardGrid()
+          .prefetchOnScroll(enabled: discovery.hasMore && !discovery.isLoading && !discovery.isLoadingAreas && discovery.error == nil) {
+            Task { await discovery.loadNext() }
+          }
       }
     }
   }

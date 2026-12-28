@@ -95,7 +95,7 @@ public actor AIConversationService {
   /// Threads kept only in memory while saving is off; dropped with the owner ticket.
   private var memoryThreads: [String: AIThread] = [:]
   private var memoryTicket: AIConversationStore.Ticket?
-  private var bundles: [String: (key: String, bundle: AIMaterialBundle)] = [:]
+  private var bundles: [String: (ticket: AIConversationStore.Ticket, key: String, bundle: AIMaterialBundle)] = [:]
   private var pendingThreads: [String: String] = [:]
 
   public init(store: AIConversationStore, materials: any AIMaterialProvider, backends: any AIBackendFactory, identity: AIIdentityGate) {
@@ -147,9 +147,14 @@ public actor AIConversationService {
 
   /// What would be sent for this preset: per-kind state, estimated tokens and availability.
   public func preview(preset: AIPreset, source: AISource, options: AIRunOptions) async throws -> AIContextPreview {
+    let ticket = store.ticket()
+    try requireCurrent(ticket)
     let snapshot = await identity.current()
-    let bundle = try await bundle(for: source, preset: preset, options: options, identity: snapshot)
+    try requireCurrent(ticket)
+    let bundle = try await bundle(for: source, preset: preset, options: options, identity: snapshot, ticket: ticket)
+    try requireCurrent(ticket)
     let backend = try await backends.backend(provider: options.provider, modelID: options.modelID)
+    try requireCurrent(ticket)
     let pack = AIContextPack.build(bundle, preset: preset, settings: options.settings, oneTime: options.oneTime,
       viewerPosition: options.viewerPosition)
     let budget = backend.budget(desiredOutput: preset.desiredOutputTokens)
@@ -157,26 +162,31 @@ public actor AIConversationService {
     let textOnly = backend.descriptor.textOnly
     let mode: AIOutputMode = textOnly && preset.markdownPrompt != nil ? .markdown : preset.output
     let input = AIPromptAssembler.Input(system: options.systemPrompt, preset: preset, pack: pack, question: nil,
-      history: history(for: source, replacing: nil), settings: options.settings, oneTime: options.oneTime, detail: options.detail,
+      history: history(for: source, replacing: nil, ticket: ticket), settings: options.settings, oneTime: options.oneTime, detail: options.detail,
       budget: budget, format: mode.isStructured ? .json : .text, preferMarkdownPrompt: textOnly)
+    try requireCurrent(ticket)
     return AIContextPreview.make(pack: pack, bundle: bundle, preset: preset, settings: options.settings,
       budget: budget, systemPrompt: options.systemPrompt,
       availability: Self.availability(preset, source: source, settings: options.settings, oneTime: options.oneTime, bundle: bundle),
       oneTime: options.oneTime, history: AIPromptAssembler.historyUse(input))
   }
   /// The thread's earlier exchanges as a request sends them (up to the turn being replaced).
-  private func history(for source: AISource, replacing: String?) -> [AIHistoryTurn] {
-    (thread(for: source)?.turns ?? []).prefix { $0.id != replacing }.map(\.historyTurn)
+  private func history(for source: AISource, replacing: String?, ticket: AIConversationStore.Ticket) -> [AIHistoryTurn] {
+    (thread(for: source, ticket: ticket)?.turns ?? []).prefix { $0.id != replacing }.map(\.historyTurn)
   }
 
   // MARK: Threads
 
   /// The thread of a source under the current account (memory only while saving is off).
   public func thread(for source: AISource) -> AIThread? {
-    let ticket = store.ticket()
+    thread(for: source, ticket: store.ticket())
+  }
+
+  private func thread(for source: AISource, ticket: AIConversationStore.Ticket) -> AIThread? {
+    guard store.isCurrent(ticket) else { return nil }
     if memoryTicket != ticket { memoryThreads = [:]; pendingThreads = [:]; memoryTicket = ticket }
-    if let thread = memoryThreads[source.identifier] { return thread }
-    return (try? store.threads(sourceKey: source.identifier, ticket: ticket))?.first
+    let thread = memoryThreads[source.identifier] ?? (try? store.threads(sourceKey: source.identifier, ticket: ticket))?.first
+    return store.isCurrent(ticket) ? thread : nil
   }
   /// Cancels running answers, then deletes every saved thread, answer and segment.
   public func clear() throws {
@@ -218,26 +228,40 @@ public actor AIConversationService {
   }
   /// Re-runs a turn without the answer cache and replaces it in the thread.
   public func regenerate(turnID: String, preset: AIPreset, source: AISource, options: AIRunOptions) -> AIConversationRun {
-    let question = thread(for: source)?.turns.first(where: { $0.id == turnID })?.question
-    return launch(preset: preset, source: source, question: question, options: options, replacing: turnID, bypassCache: true)
+    launch(preset: preset, source: source, question: nil, options: options, replacing: turnID, bypassCache: true)
   }
 
   private func launch(preset: AIPreset, source: AISource, question: String?, options: AIRunOptions, replacing: String?,
     bypassCache: Bool) -> AIConversationRun {
-    let existing = thread(for: source)
+    // Pin both the question and the run to the same ticket; an asynchronous task must not
+    // acquire a new owner's ticket after it has already captured the old owner's thread.
+    let ticket = store.ticket()
+    let turnID = replacing ?? UUID().uuidString
+    let existing = thread(for: source, ticket: ticket)
+    let replacedTurn = existing?.turns.first(where: { $0.id == replacing })
+    guard !Task.isCancelled, store.isCurrent(ticket), replacing == nil || replacedTurn != nil else {
+      let event: AIConversationEvent = Task.isCancelled ? .cancelled : .failed(AIConversationFailure.identityChanged.localizedDescription)
+      let events = AsyncStream<AIConversationEvent> { continuation in
+        continuation.yield(event)
+        continuation.finish()
+      }
+      return AIConversationRun(threadID: UUID().uuidString, turnID: turnID, events: events)
+    }
+    let runQuestion = replacing == nil ? question : replacedTurn?.question
     // Runs started before the first answer is saved share one thread per source.
     let threadID = existing?.id ?? pendingThreads[source.identifier] ?? UUID().uuidString
     pendingThreads[source.identifier] = threadID
-    let turnID = replacing ?? UUID().uuidString
     let (stream, continuation) = AsyncStream<AIConversationEvent>.makeStream(bufferingPolicy: .unbounded)
     runs.removeValue(forKey: threadID)?.task.cancel()
     let runID = UUID()
     let task = Task { [weak self] in
       guard let self else { continuation.finish(); return }
-      continuation.yield(.started(threadID: threadID, turnID: turnID))
       do {
-        let turn = try await self.execute(preset: preset, source: source, question: question, options: options, threadID: threadID,
-          turnID: turnID, replacing: replacing, bypassCache: bypassCache) { continuation.yield($0) }
+        guard self.store.isCurrent(ticket) else { throw AIConversationFailure.identityChanged }
+        continuation.yield(.started(threadID: threadID, turnID: turnID))
+        let turn = try await self.execute(preset: preset, source: source, question: runQuestion, options: options, threadID: threadID,
+          turnID: turnID, replacing: replacing, bypassCache: bypassCache, ticket: ticket) { continuation.yield($0) }
+        guard self.store.isCurrent(ticket) else { throw AIConversationFailure.identityChanged }
         continuation.yield(.completed(turn))
       } catch is CancellationError {
         continuation.yield(.cancelled)
@@ -265,24 +289,28 @@ public actor AIConversationService {
     return "AI 请求失败，请稍后重试。"
   }
 
-  private func bundle(for source: AISource, preset: AIPreset, options: AIRunOptions, identity snapshot: AuthSnapshot?) async throws -> AIMaterialBundle {
+  private func bundle(for source: AISource, preset: AIPreset, options: AIRunOptions, identity snapshot: AuthSnapshot?,
+    ticket: AIConversationStore.Ticket) async throws -> AIMaterialBundle {
+    try requireCurrent(ticket)
     let kinds = Set(preset.materials.filter { options.settings.allows($0, oneTime: options.oneTime) })
     let key = AIHash.digest([("kinds", kinds.map(\.rawValue).sorted().joined(separator: ",")),
       ("identity", snapshot.map { "\($0.epoch):\($0.identityRevision)" } ?? "none"), ("ai", options.settings.excludeAISubtitles ? "1" : "0"),
       ("languages", options.settings.subtitleLanguages.joined(separator: ",")), ("fallback", options.fallbackChapters.map(\.title).joined(separator: "|")),
       ("danmaku", String(options.loadedDanmaku?.count ?? -1))])
-    if let cached = bundles[source.identifier], cached.key == key { return cached.bundle }
+    if let cached = bundles[source.identifier], cached.ticket == ticket, cached.key == key { return cached.bundle }
     let bundle = try await materials.gather(source: source, kinds: kinds, settings: options.settings, identity: snapshot,
       fallbackChapters: options.fallbackChapters, loadedDanmaku: options.loadedDanmaku)
+    try requireCurrent(ticket)
     // A material that failed for a passing reason is fetched again next time (重试 included).
     guard !bundle.transient else { bundles.removeValue(forKey: source.identifier); return bundle }
     if bundles.count > 8 { bundles.removeAll() }
-    bundles[source.identifier] = (key, bundle)
+    bundles[source.identifier] = (ticket, key, bundle)
     return bundle
   }
 
   private func execute(preset: AIPreset, source: AISource, question: String?, options: AIRunOptions, threadID: String, turnID: String,
-    replacing: String?, bypassCache: Bool, emit: @escaping @Sendable (AIConversationEvent) -> Void) async throws -> AITurn {
+    replacing: String?, bypassCache: Bool, ticket: AIConversationStore.Ticket, emit: @escaping @Sendable (AIConversationEvent) -> Void) async throws -> AITurn {
+    try requireCurrent(ticket)
     if preset.style == .conversation {
       guard let question, !question.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
         throw AIConversationFailure.unavailable("请输入关于当前内容的问题。")
@@ -290,15 +318,17 @@ public actor AIConversationService {
       guard question.utf8.count <= 64 * 1024 else { throw AIConversationFailure.unavailable("问题过长，请缩短后重试。") }
     }
     try source.validate()
-    let ticket = store.ticket()
     let snapshot = await identity.current()
+    try requireCurrent(ticket)
     let initial = Self.availability(preset, source: source, settings: options.settings, oneTime: options.oneTime)
     if let reason = initial.reason { throw AIConversationFailure.unavailable(reason) }
     emit(.status(.loadingMaterials))
     let backend = try await backends.backend(provider: options.provider, modelID: options.modelID)
     let revision = backend.descriptor.revision
-    let bundle = try await bundle(for: source, preset: preset, options: options, identity: snapshot)
+    try requireCurrent(ticket)
+    let bundle = try await bundle(for: source, preset: preset, options: options, identity: snapshot, ticket: ticket)
     try await verify(snapshot: snapshot, ticket: ticket, revision: revision)
+    try requireCurrent(ticket)
     let availability = Self.availability(preset, source: source, settings: options.settings, oneTime: options.oneTime, bundle: bundle)
     if let reason = availability.reason { throw AIConversationFailure.unavailable(reason) }
 
@@ -308,21 +338,24 @@ public actor AIConversationService {
     var budget = backend.budget(desiredOutput: preset.desiredOutputTokens)
     let pack = AIContextPack.build(bundle, preset: preset, settings: options.settings, oneTime: options.oneTime,
       viewerPosition: options.viewerPosition)
-    let history = history(for: source, replacing: replacing)
+    let history = history(for: source, replacing: replacing, ticket: ticket)
     var reductions = 0
     while true {
       do {
+        try requireCurrent(ticket)
         // Segment cut points come from the source's chapters whenever they may be used at all,
         // so every preset on the same video produces the same segments (and reuses them).
         let boundaries = options.settings.allows(.officialSummary, oneTime: options.oneTime) ? bundle.viewPoints.map(\.start) : []
         let prepared = try await prepare(pack: pack, boundaries: boundaries, preset: preset, question: question, history: history, options: options,
           budget: budget, format: format, textOnly: textOnly, backend: backend, ticket: ticket, snapshot: snapshot, emit: emit)
+        try requireCurrent(ticket)
         let key = Self.answerKey(source: source, preset: preset, mode: mode, request: prepared.assembly.request, pack: prepared.pack,
           descriptor: backend.descriptor, options: options)
         let validator = AIStructuredValidator(duration: source.duration, evidence: prepared.pack.evidence, danmaku: bundle.danmaku)
         var notes = prepared.assembly.notes + (prepared.coverageNote.map { [$0] } ?? [])
         for note in notes { emit(.status(.degraded(note))) }
         if !bypassCache, persists(options), let hit = try? store.answer(key: key, ticket: ticket) {
+          try requireCurrent(ticket)
           emit(.status(.cached))
           if case .structured(let result) = hit.content { emit(.structured(result)) } else { emit(.textDelta(hit.rawText)) }
           let turn = AITurn(id: turnID, presetID: preset.id, presetName: preset.name, question: question, content: hit.content,
@@ -334,6 +367,7 @@ public actor AIConversationService {
         emit(.status(mode.isStructured ? .organizing : .generating))
         var text = ""
         let effort = options.effort ?? (preset.style == .conversation ? "medium" : "low")
+        try requireCurrent(ticket)
         for try await delta in backend.stream(prepared.assembly.request, options: AIResponseOptions(effort: effort), streaming: options.streaming) {
           try Task.checkCancellation()
           try await verify(snapshot: snapshot, ticket: ticket, revision: revision)
@@ -341,6 +375,7 @@ public actor AIConversationService {
           if !mode.isStructured { emit(.textDelta(delta)) }
         }
         try await verify(snapshot: snapshot, ticket: ticket, revision: revision)
+        try requireCurrent(ticket)
         text = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty else { throw AIChatFailure.emptyResponse }
         let content = validator.validate(text, mode: mode)
@@ -363,6 +398,7 @@ public actor AIConversationService {
         return turn
       } catch let failure as AIChatFailure where failure == .contextTooLong && !budget.known && reductions < 2 {
         // Unknown window: plan one size smaller and try again (at most twice).
+        try requireCurrent(ticket)
         guard let smaller = budget.reduced() else { throw failure }
         budget = smaller; reductions += 1
         emit(.status(.degraded("模型上下文长度未知，已按约 \(smaller.contextTokens / 1000)K 重新规划")))
@@ -380,6 +416,7 @@ public actor AIConversationService {
   private func prepare(pack: AIContextPack, boundaries: [Double], preset: AIPreset, question: String?, history: [AIHistoryTurn], options: AIRunOptions,
     budget: AIRequestBudget, format: AIResponseFormat, textOnly: Bool, backend: any AIModelBackend, ticket: AIConversationStore.Ticket,
     snapshot: AuthSnapshot?, emit: @escaping @Sendable (AIConversationEvent) -> Void) async throws -> Prepared {
+    try requireCurrent(ticket)
     func input(_ pack: AIContextPack) -> AIPromptAssembler.Input {
       AIPromptAssembler.Input(system: options.systemPrompt, preset: preset, pack: pack, question: question, history: history,
         settings: options.settings, oneTime: options.oneTime, detail: options.detail, budget: budget, format: format,
@@ -420,6 +457,8 @@ public actor AIConversationService {
       cached: { key in persist() ? (try? store.segment(key: key, ticket: ticket)) ?? nil : nil },
       store: { key, text in if persist() { _ = try? store.save(segment: text, key: key, ticket: ticket) } },
       generate: { request in
+        try Task.checkCancellation()
+        guard store.isCurrent(ticket) else { throw CancellationError() }
         var text = ""
         for try await delta in backend.stream(request, options: AIResponseOptions(effort: "low"), streaming: true) {
           try Task.checkCancellation()
@@ -429,6 +468,7 @@ public actor AIConversationService {
           guard store.isCurrent(ticket) else { throw CancellationError() }
           text += delta
         }
+        guard store.isCurrent(ticket) else { throw CancellationError() }
         return text
       },
       progress: { done, total in emit(.status(.segmenting(done: done, total: total))) })
@@ -449,11 +489,13 @@ public actor AIConversationService {
     guard groups.count < summaries.count else { throw AIConversationFailure.tooLong("内容过长，分段整理后仍超出当前模型的长度。") }
     var merged: [AISegmentSummary] = []
     for (index, group) in groups.enumerated() {
+      try requireCurrent(ticket)
       emit(.status(.segmenting(done: index, total: groups.count)))
       var text = ""
       for try await delta in backend.stream(AISegmentPlanner.reduceRequest(group, metadata: metadata, system: system, budget: mapBudget),
         options: AIResponseOptions(effort: "low"), streaming: true) {
-        try Task.checkCancellation(); text += delta
+        try requireCurrent(ticket)
+        text += delta
       }
       try await verify(snapshot: snapshot, ticket: ticket, revision: descriptor.revision)
       let first = group.first!, last = group.last!
@@ -483,21 +525,29 @@ public actor AIConversationService {
     return cues.isEmpty ? nil : AITranscript(language: "", isAI: false, cues: cues)
   }
 
-  private func verify(snapshot: AuthSnapshot?, ticket: AIConversationStore.Ticket, revision: UInt64) async throws {
+  private func requireCurrent(_ ticket: AIConversationStore.Ticket) throws {
     try Task.checkCancellation()
+    guard store.isCurrent(ticket) else { throw AIConversationFailure.identityChanged }
+  }
+
+  private func verify(snapshot: AuthSnapshot?, ticket: AIConversationStore.Ticket, revision: UInt64) async throws {
+    try requireCurrent(ticket)
     if let snapshot {
       guard let now = await identity.current(), now.epoch == snapshot.epoch, now.identityRevision == snapshot.identityRevision else {
         throw AIConversationFailure.identityChanged
       }
     }
-    guard store.isCurrent(ticket) else { throw AIConversationFailure.identityChanged }
-    guard await backends.revision() == revision else { throw AIConversationFailure.configurationChanged }
+    try requireCurrent(ticket)
+    // Checking the backend configuration suspends too; re-check the pinned owner afterwards.
+    let currentRevision = await backends.revision()
+    try requireCurrent(ticket)
+    guard currentRevision == revision else { throw AIConversationFailure.configurationChanged }
   }
 
   private func commit(_ turn: AITurn, threadID: String, source: AISource, replacing: String?, options: AIRunOptions,
     ticket: AIConversationStore.Ticket) async throws {
     guard store.isCurrent(ticket) else { throw AIConversationFailure.identityChanged }
-    if memoryTicket != ticket { memoryThreads = [:]; memoryTicket = ticket }
+    if memoryTicket != ticket { memoryThreads = [:]; pendingThreads = [:]; memoryTicket = ticket }
     var thread: AIThread
     if let memory = memoryThreads[source.identifier] { thread = memory }
     else if let saved = try store.thread(id: threadID, ticket: ticket) { thread = saved }

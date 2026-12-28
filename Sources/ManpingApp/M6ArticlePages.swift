@@ -3,6 +3,7 @@ import SwiftUI
 
 struct ArticleBrowserPage: View {
   @StateObject private var browse: ArticleBrowserModel
+  @State private var compactCards = false
   let refreshToken: Int
   let initialSection: Int64
   let openArticle: (ArticleSummary) -> Void
@@ -89,7 +90,7 @@ struct ArticleBrowserPage: View {
         ScrollView {
           LazyVStack(spacing: 12) {
             ForEach(Array(browse.articles.enumerated()), id: \.element.id) { index, article in
-              ArticleCard(article: article, rank: browse.selectedParent == -2 ? index + 1 : nil,
+              ArticleCard(article: article, rank: browse.selectedParent == -2 ? index + 1 : nil, compact: compactCards,
                 open: { openArticle(article) }, onUser: onUser)
             }
             if let error = browse.error {
@@ -99,7 +100,8 @@ struct ArticleBrowserPage: View {
               LoadMoreFooter(isLoading: browse.isLoading, autoLoad: false) { Task { await browse.loadNext() } }
             }
           }.padding(Theme.gridPadding).frame(maxWidth: 920).frame(maxWidth: .infinity)
-        }.prefetchOnScroll(enabled: browse.hasMore && !browse.isLoading && browse.error == nil) {
+        }.onGeometryChange(for: Bool.self) { $0.size.width < 680 } action: { compactCards = $0 }
+        .prefetchOnScroll(enabled: browse.hasMore && !browse.isLoading && browse.error == nil) {
           Task { await browse.loadNext() }
         }
       }
@@ -110,42 +112,67 @@ struct ArticleBrowserPage: View {
 private struct ArticleCard: View {
   let article: ArticleSummary
   let rank: Int?
+  let compact: Bool
   let open: () -> Void
   let onUser: (Int64) -> Void
   @Environment(\.colorScheme) private var scheme
   var body: some View {
-    HStack(alignment: .top, spacing: 16) {
-      if let rank {
-        Text(String(rank)).font(.system(size: 20, weight: .bold).monospacedDigit())
-          .foregroundStyle(rank <= 3 ? Theme.accentText(scheme) : Theme.tertiaryText(scheme)).frame(width: 30)
+    VStack(alignment: .leading, spacing: 10) {
+      HStack(alignment: .top, spacing: compact ? 10 : 16) {
+        if let rank {
+          Text(String(rank)).font(.system(size: 20, weight: .bold).monospacedDigit())
+            .foregroundStyle(rank <= 3 ? Theme.accentText(scheme) : Theme.tertiaryText(scheme)).frame(minWidth: 24)
+        }
+        VStack(alignment: .leading, spacing: 10) {
+          Button(action: open) {
+            VStack(alignment: .leading, spacing: 8) {
+              Text(article.title).font(Theme.Font.section).lineLimit(2)
+              Text(article.summary).font(Theme.Font.body).foregroundStyle(Theme.secondaryText(scheme)).lineLimit(compact ? 2 : 3)
+            }.frame(maxWidth: .infinity, alignment: .leading).contentShape(Rectangle())
+          }.buttonStyle(.plain).help(article.title)
+          if !compact { metadata }
+        }
+        if article.cover != nil {
+          Button(action: open) { Thumbnail(url: article.cover, width: compact ? 112 : 150, height: compact ? 70 : 94).clipped() }
+            .buttonStyle(CardPressStyle()).clipShape(RoundedRectangle(cornerRadius: Theme.Radius.sm, style: .continuous))
+            .accessibilityLabel(article.title)
+        }
       }
-      VStack(alignment: .leading, spacing: 10) {
-        Button(action: open) {
-          VStack(alignment: .leading, spacing: 8) {
-            Text(article.title).font(Theme.Font.section).lineLimit(2)
-            Text(article.summary).font(Theme.Font.body).foregroundStyle(Theme.secondaryText(scheme)).lineLimit(3)
-          }.frame(maxWidth: .infinity, alignment: .leading).contentShape(Rectangle())
-        }.buttonStyle(.plain)
-        HStack(spacing: 8) {
-          Button { onUser(article.author.id) } label: {
-            HStack(spacing: 6) {
-              CachedImage(url: article.author.avatar).frame(width: 22, height: 22).clipShape(Circle())
-              Text(article.author.name).lineLimit(1)
-            }
-          }.buttonStyle(.plain).disabled(article.author.id <= 0)
-          if let publishedAt = article.publishedAt {
-            Text(Date(timeIntervalSince1970: Double(publishedAt)), style: .relative)
-          }
-          Spacer(minLength: 4)
-          Label("\(article.stats.reads)", systemImage: "eye")
-          Label("\(article.stats.likes)", systemImage: "hand.thumbsup")
-          Label("\(article.stats.replies)", systemImage: "text.bubble")
-        }.font(Theme.Font.caption.monospacedDigit()).foregroundStyle(Theme.tertiaryText(scheme))
-      }
-      if article.cover != nil {
-        Button(action: open) { CachedImage(url: article.cover).frame(width: 150, height: 94).clipped() }
-          .buttonStyle(CardPressStyle()).clipShape(RoundedRectangle(cornerRadius: Theme.Radius.sm, style: .continuous))
-      }
+      if compact { metadata }
     }.padding(16).foregroundStyle(Theme.text(scheme)).cardSurface(scheme)
+  }
+
+  private var metadata: some View {
+    ViewThatFits(in: .horizontal) {
+      HStack(spacing: 8) { byline; Spacer(minLength: 4); statistics }
+      VStack(alignment: .leading, spacing: 6) { byline; statistics }
+    }.font(Theme.Font.caption.monospacedDigit()).foregroundStyle(Theme.tertiaryText(scheme)).lineLimit(1)
+  }
+
+  private var byline: some View {
+    HStack(spacing: 8) {
+      Button { onUser(article.author.id) } label: {
+        HStack(spacing: 6) {
+          Thumbnail(url: article.author.avatar, width: 22, height: 22).clipShape(Circle())
+          Text(article.author.name)
+        }
+      }.buttonStyle(.plain).disabled(article.author.id <= 0).help(article.author.name)
+      if let publishedAt = article.publishedAt {
+        Text(Date(timeIntervalSince1970: Double(publishedAt)), style: .relative).fixedSize()
+      }
+    }
+  }
+
+  private var statistics: some View {
+    HStack(spacing: 10) {
+      metric("阅读", article.stats.reads, "eye")
+      metric("点赞", article.stats.likes, "hand.thumbsup")
+      metric("评论", article.stats.replies, "text.bubble")
+    }.fixedSize()
+  }
+
+  private func metric(_ name: String, _ value: Int, _ symbol: String) -> some View {
+    Label(ArticleFormat.count(value), systemImage: symbol)
+      .help("\(name) \(value)").accessibilityLabel("\(name) \(value)")
   }
 }

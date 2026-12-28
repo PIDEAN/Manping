@@ -114,7 +114,6 @@ struct M3CollectionResults: View {
   @ObservedObject var model: AppModel
   let emptyTitle: String
   let remove: (LibraryEntry) -> Void
-  @Environment(\.browsingPageActive) private var browsingPageActive
   @Environment(\.colorScheme) private var scheme
   var body: some View {
     VStack(spacing: 0) {
@@ -145,14 +144,8 @@ struct M3CollectionResults: View {
         ScrollView {
           LazyVGrid(columns: [GridItem(.adaptive(minimum: collection.isPGC ? 148 : Theme.gridMinimum),
             spacing: Theme.gridSpacing)], spacing: collection.isPGC ? 24 : Theme.gridSpacing) {
-            ForEach(collection.entries) { entry in
-              card(entry).onAppear {
-                if browsingPageActive, entry.id == collection.entries.last?.id, collection.error == nil {
-                  Task { await collection.loadNext() }
-                }
-              }
-            }
-          }.cardGridContent().padding(Theme.gridPadding)
+            ForEach(collection.entries) { entry in card(entry) }
+          }.cardGridContent(poster: collection.isPGC).padding(Theme.gridPadding)
           if let error = collection.error {
             VStack(spacing: 10) {
               InlineErrorText(message: error)
@@ -162,6 +155,7 @@ struct M3CollectionResults: View {
             LoadMoreFooter(isLoading: collection.isLoading, autoLoad: false) { Task { await collection.loadNext() } }
           }
         }.frame(maxWidth: .infinity, maxHeight: .infinity).cardGrid()
+          .prefetchOnScroll(enabled: collection.canPrefetch) { Task { await collection.loadNext() } }
       }
       if collection.isMutating {
         HStack(spacing: 12) {
@@ -196,11 +190,11 @@ struct M3CollectionResults: View {
     }.opacity(collection.isSelecting && !collection.selectedIDs.contains(entry.id) ? 0.82 : 1)
   }
   private func videoCard(_ video: Video, entry: LibraryEntry) -> some View {
-    VideoCard(video: video) { activate(entry) }
+    VideoCard(video: video, showsAddedDate: true) { activate(entry) }
       .overlay(alignment: .topLeading) {
         if !collection.isSelecting, let mid = video.authorID, mid > 0 {
           Button { model.openOverlay(.userSpace(mid)) } label: {
-            CachedImage(url: video.avatar).frame(width: 26, height: 26).clipShape(Circle())
+            Thumbnail(url: video.avatar, width: 26, height: 26).clipShape(Circle())
               .overlay(Circle().strokeBorder(.white.opacity(0.85), lineWidth: 1.5))
           }.buttonStyle(.plain).help(video.author).padding(8)
         }

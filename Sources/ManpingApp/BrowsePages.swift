@@ -56,7 +56,7 @@ struct VideoPartitionPage: View {
     }
     .pageToolbar(title: "分区", subtitle: parent.map { showsRanking ? "\($0.title) · 排行榜" : $0.title },
       refreshing: feed.state.isLoading && !feed.state.items.isEmpty, refresh: { feed.refresh() })
-    .task(id: refreshToken) { directory.loadIfNeeded(service: service) }
+    .task(id: refreshToken) { directory.activate(refreshToken: refreshToken, service: service) }
     .onChange(of: directory.partitions.map(\.id)) { _, ids in
       if !ids.contains(selectedParentID ?? -1) {
         selectedParentID = ids.first
@@ -84,7 +84,6 @@ struct VideoPartitionPage: View {
           order: chosenOrder, cursor: cursor)
       }
     }
-    .onChange(of: refreshToken) { _, _ in directory.load(service: service) }
     .onDisappear {
       feed.deactivate()
       directory.cancel()

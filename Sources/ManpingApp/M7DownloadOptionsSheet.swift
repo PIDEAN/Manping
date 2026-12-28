@@ -59,10 +59,10 @@ struct M7DownloadOptionsSheet: View {
           .buttonStyle(AppButtonStyle(role: .plain, size: .small, iconOnly: true)).help("关闭")
       }
       ScrollView {
-        VStack(alignment: .leading, spacing: 20) {
+        VStack(alignment: .leading, spacing: 12) {
           Text(title).font(Theme.Font.headline).lineLimit(2)
           section("画质") {
-            LazyVGrid(columns: [GridItem(.adaptive(minimum: 110), spacing: 6)], alignment: .leading, spacing: 6) {
+            FlowLayout(spacing: 6) {
               ForEach(qualities, id: \.id) { value in
                 choice(value.title, selected: quality == value.id) { quality = value.id }
               }
@@ -98,7 +98,7 @@ struct M7DownloadOptionsSheet: View {
             if content == .video { check("同时下载弹幕", value: $includeDanmaku) }
             if content == .subtitle {
               check("过滤 AI 字幕", value: $filterAISubtitle)
-              HStack(spacing: 6) {
+              FlowLayout(spacing: 6) {
                 ForEach(availableTracks) { track in
                   choice(track.title + (track.isAI ? " · AI" : ""), selected: subtitleID == track.id) { subtitleID = track.id }
                 }
@@ -111,13 +111,13 @@ struct M7DownloadOptionsSheet: View {
           section("保存位置") {
             HStack(spacing: 10) {
               Text(directory.isEmpty ? "请选择文件夹" : directory).font(Theme.Font.caption)
-                .lineLimit(1).truncationMode(.middle).frame(maxWidth: .infinity, alignment: .leading)
+                .lineLimit(1).truncationMode(.middle).frame(maxWidth: .infinity, alignment: .leading).help(directory)
               Button { chooseDirectory() } label: { Label("选择…", systemImage: "folder") }
                 .buttonStyle(AppButtonStyle(size: .small))
             }
           }
           if let validationError { InlineErrorText(message: validationError) }
-        }.padding(Theme.gridPadding)
+        }.padding(.horizontal, Theme.gridPadding).padding(.vertical, 12)
       }
       Hairline()
       HStack(spacing: 10) {
@@ -136,14 +136,14 @@ struct M7DownloadOptionsSheet: View {
       }
   }
   private func section<Content: View>(_ title: String, @ViewBuilder body: () -> Content) -> some View {
-    VStack(alignment: .leading, spacing: 8) {
+    VStack(alignment: .leading, spacing: 5) {
       Text(title).font(Theme.Font.caption2.weight(.semibold)).foregroundStyle(Theme.tertiaryText(scheme)).padding(.horizontal, 4)
-      VStack(alignment: .leading, spacing: 10) { body() }.frame(maxWidth: .infinity, alignment: .leading)
-        .padding(14).cardSurface(scheme)
+      VStack(alignment: .leading, spacing: 8) { body() }.frame(maxWidth: .infinity, alignment: .leading)
+        .padding(.horizontal, 14).padding(.vertical, 10).cardSurface(scheme)
     }
   }
   private func choice(_ title: String, selected: Bool, action: @escaping () -> Void) -> some View {
-    Button(title, action: action).buttonStyle(ChipStyle(selected: selected))
+    Button(title, action: action).buttonStyle(ChipStyle(selected: selected)).help(title)
   }
   private func check(_ title: String, value: Binding<Bool>) -> some View {
     Toggle(title, isOn: value).toggleStyle(.checkbox).font(Theme.Font.body)
